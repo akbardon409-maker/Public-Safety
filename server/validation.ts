@@ -208,3 +208,15 @@ export const sosLogSchema = z.object({
 export const userStatusSchema = z.object({
   status: z.enum(['active', 'suspended']),
 });
+
+export const createFacilitySchema = z.object({
+  name: z.string().trim().min(3, 'Facility name is required.').max(120),
+  type: z.enum(['police', 'fire', 'hospital', 'shelter']),
+  district: z.string().trim().min(2).max(60),
+  address: z.string().trim().min(4, 'Enter the real street address.').max(220),
+  phone: z.string().trim().max(40).optional().default(''),
+  hours: z.string().trim().max(80).optional().default('Open 24 hours'),
+  capacityNote: z.string().trim().max(260).optional().default(''),
+  lat: z.number().min(-90).max(90).optional(),
+  lon: z.number().min(-180).max(180).optional(),
+});

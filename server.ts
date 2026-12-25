@@ -14,6 +14,7 @@ import {
   deletePhotoFromDisk,
   getDb,
   mapAlertRow,
+  mapFacilityRow,
   mapReportRow,
   mapUserRow,
   recordAudit,
@@ -32,6 +33,7 @@ import {
   adminSetupSchema,
   adminUpdateReportSchema,
   createAlertSchema,
+  createFacilitySchema,
   createReportSchema,
   disableTwoFactorSchema,
   forgotPasswordSchema,
@@ -1279,6 +1281,408 @@ async function startServer() {
     });
   });
 
+  // --- Real SQLite Facilities API ---
+  app.get('/api/facilities', (_req, res) => {
+    const rows = db
+      .prepare('SELECT * FROM facilities ORDER BY type ASC, name ASC')
+      .all() as Record<string, unknown>[];
+    res.json({ facilities: rows.map(mapFacilityRow) });
+  });
+
+  app.post('/api/admin/facilities', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const parsed = createFacilitySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json(formatZodError(parsed.error));
+      return;
+    }
+    const id = `fac-${Date.now()}-${crypto.randomInt(100, 999)}`;
+    const base = DISTRICT_COORDS[parsed.data.district] ?? { x: 485, y: 295 };
+    const mapX = Math.min(940, Math.max(60, base.x + crypto.randomInt(-40, 40)));
+    const mapY = Math.min(540, Math.max(60, base.y + crypto.randomInt(-30, 30)));
+    db.prepare(`
+      INSERT INTO facilities (id, name, type, district, address, phone, hours, capacity_note, lat, lon, map_x, map_y, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      parsed.data.name,
+      parsed.data.type,
+      parsed.data.district,
+      parsed.data.address,
+      parsed.data.phone ?? '',
+      parsed.data.hours ?? 'Open 24 hours',
+      parsed.data.capacityNote ?? '',
+      parsed.data.lat ?? null,
+      parsed.data.lon ?? null,
+      mapX,
+      mapY,
+      formatNowShort()
+    );
+    const created = mapFacilityRow(
+      db.prepare('SELECT * FROM facilities WHERE id = ?').get(id) as Record<string, unknown>
+    );
+    recordAudit(req.auth!.email, 'Added Safety Facility', created.name);
+    broadcastEvent('facility_updated', { id: created.id });
+    res.status(201).json({ facility: created });
+  });
+
+  app.delete('/api/admin/facilities/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const row = db
+      .prepare('SELECT id, name FROM facilities WHERE id = ? LIMIT 1')
+      .get(req.params.id) as { id: string; name: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Facility not found.' });
+      return;
+    }
+    db.prepare('DELETE FROM facilities WHERE id = ?').run(row.id);
+    recordAudit(req.auth!.email, 'Deleted Safety Facility', row.name);
+    broadcastEvent('facility_updated', { id: row.id });
+    res.json({ ok: true });
+  });
+
+  // --- Live Public Data Proxy (Open-Meteo + OpenStreetMap, no API key required) ---
+  const liveCache = new Map<string, { expires: number; data: unknown }>();
+  const getCached = <T>(key: string): T | null => {
+    const hit = liveCache.get(key);
+    if (!hit || hit.expires < Date.now()) return null;
+    return hit.data as T;
+  };
+  const setCached = (key: string, data: unknown, ttlMs = 5 * 60 * 1000) => {
+    liveCache.set(key, { expires: Date.now() + ttlMs, data });
+    if (liveCache.size > 100) {
+      const oldest = liveCache.keys().next().value;
+      if (oldest) liveCache.delete(oldest);
+    }
+  };
+
+  const parseCoords = (latRaw: unknown, lonRaw: unknown): { lat: number; lon: number } | null => {
+    const lat = Number(latRaw);
+    const lon = Number(lonRaw);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+    return { lat, lon };
+  };
+
+  const haversineKm = (lat1: number, lon1: number, lat2: number, lon2: number): number => {
+    const toRad = (d: number) => (d * Math.PI) / 180;
+    const R = 6371;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  };
+
+  const describeWmoCode = (
+    code: number,
+    precip: number,
+    wind: number
+  ): { condition: string; riskLevel: 'Normal' | 'Advisory' | 'Critical'; riskMessage: string } => {
+    if (code >= 95) {
+      return {
+        condition: 'Thunderstorm',
+        riskLevel: 'Critical',
+        riskMessage: 'Active thunderstorm conditions. Avoid open areas and downed wires.',
+      };
+    }
+    if (code >= 65 || precip >= 10) {
+      return {
+        condition: 'Heavy Rain',
+        riskLevel: 'Critical',
+        riskMessage: 'Heavy precipitation detected. Watch for standing water and low underpass flooding.',
+      };
+    }
+    if (wind >= 45) {
+      return {
+        condition: 'High Wind',
+        riskLevel: 'Advisory',
+        riskMessage: 'Strong winds reported. Watch for loose signage and falling branches.',
+      };
+    }
+    if (code >= 71 && code <= 77) {
+      return {
+        condition: 'Snowfall',
+        riskLevel: 'Advisory',
+        riskMessage: 'Snow conditions may reduce road visibility and traction.',
+      };
+    }
+    if (code >= 51 && code <= 64) {
+      return {
+        condition: 'Rain / Drizzle',
+        riskLevel: 'Advisory',
+        riskMessage: 'Wet road surfaces. Allow extra braking distance while driving.',
+      };
+    }
+    if (code >= 45 && code <= 48) {
+      return {
+        condition: 'Fog / Low Visibility',
+        riskLevel: 'Advisory',
+        riskMessage: 'Fog detected. Use low-beam headlights and drive slowly.',
+      };
+    }
+    if (code === 0) {
+      return { condition: 'Clear Sky', riskLevel: 'Normal', riskMessage: 'No active weather hazards reported.' };
+    }
+    if (code >= 1 && code <= 3) {
+      return { condition: 'Partly Cloudy', riskLevel: 'Normal', riskMessage: 'Conditions appear stable.' };
+    }
+    return { condition: 'Overcast', riskLevel: 'Normal', riskMessage: 'Conditions appear stable.' };
+  };
+
+  const fetchPlaceName = async (lat: number, lon: number): Promise<string> => {
+    const key = `rev:${lat.toFixed(3)},${lon.toFixed(3)}`;
+    const cached = getCached<string>(key);
+    if (cached) return cached;
+    try {
+      const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(
+        lat
+      )}&lon=${encodeURIComponent(lon)}`;
+      const r = await fetch(url, {
+        headers: { 'User-Agent': 'CivicShield/1.0 (public-safety-portal)' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!r.ok) return `${lat.toFixed(3)}, ${lon.toFixed(3)}`;
+      const data = (await r.json()) as {
+        address?: Record<string, string>;
+        display_name?: string;
+      };
+      const addr = data.address ?? {};
+      const short =
+        [
+          addr.suburb || addr.neighbourhood || addr.road,
+          addr.city || addr.town || addr.village || addr.county,
+          addr.country,
+        ]
+          .filter(Boolean)
+          .join(', ') ||
+        data.display_name?.split(',').slice(0, 3).join(', ') ||
+        `${lat.toFixed(3)}, ${lon.toFixed(3)}`;
+      setCached(key, short, 15 * 60 * 1000);
+      return short;
+    } catch {
+      return `${lat.toFixed(3)}, ${lon.toFixed(3)}`;
+    }
+  };
+
+  app.get('/api/live/reverse', reportLimiter, async (req, res) => {
+    const coords = parseCoords(req.query.lat, req.query.lon);
+    if (!coords) {
+      res.status(400).json({ error: 'Valid latitude and longitude are required.' });
+      return;
+    }
+    const placeName = await fetchPlaceName(coords.lat, coords.lon);
+    res.json({ placeName });
+  });
+
+  app.get('/api/live/geocode', reportLimiter, async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 2 || q.length > 120) {
+      res.status(400).json({ error: 'Enter at least 2 characters to search a city or area.' });
+      return;
+    }
+    const key = `geo:${q.toLowerCase()}`;
+    const cached = getCached<Array<{ name: string; lat: number; lon: number }>>(key);
+    if (cached) {
+      res.json({ places: cached });
+      return;
+    }
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(q)}`;
+      const r = await fetch(url, {
+        headers: { 'User-Agent': 'CivicShield/1.0 (public-safety-portal)' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!r.ok) {
+        res.status(502).json({ error: 'Location search service is temporarily unavailable.' });
+        return;
+      }
+      const raw = (await r.json()) as Array<{ display_name: string; lat: string; lon: string }>;
+      const places = raw.map((item) => ({
+        name: item.display_name,
+        lat: Number(item.lat),
+        lon: Number(item.lon),
+      }));
+      setCached(key, places, 10 * 60 * 1000);
+      res.json({ places });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach location search right now.' });
+    }
+  });
+
+  app.get('/api/live/weather', reportLimiter, async (req, res) => {
+    const coords = parseCoords(req.query.lat, req.query.lon);
+    if (!coords) {
+      res.status(400).json({ error: 'Valid latitude and longitude are required.' });
+      return;
+    }
+    const key = `wx:${coords.lat.toFixed(2)},${coords.lon.toFixed(2)}`;
+    const cached = getCached<Record<string, unknown>>(key);
+    if (cached) {
+      res.json({ weather: cached });
+      return;
+    }
+    try {
+      const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(
+        coords.lat
+      )}&longitude=${encodeURIComponent(
+        coords.lon
+      )}&current=temperature_2m,precipitation,wind_speed_10m,weather_code`;
+      const [wxRes, placeName] = await Promise.all([
+        fetch(wxUrl, { signal: AbortSignal.timeout(6000) }),
+        fetchPlaceName(coords.lat, coords.lon),
+      ]);
+      if (!wxRes.ok) {
+        res.status(502).json({ error: 'Weather service temporarily unavailable.' });
+        return;
+      }
+      const wxJson = (await wxRes.json()) as {
+        current?: {
+          time?: string;
+          temperature_2m?: number;
+          precipitation?: number;
+          wind_speed_10m?: number;
+          weather_code?: number;
+        };
+      };
+      const cur = wxJson.current ?? {};
+      const temp = Number(cur.temperature_2m ?? 0);
+      const precip = Number(cur.precipitation ?? 0);
+      const wind = Number(cur.wind_speed_10m ?? 0);
+      const code = Number(cur.weather_code ?? 0);
+      const status = describeWmoCode(code, precip, wind);
+      const weather = {
+        lat: coords.lat,
+        lon: coords.lon,
+        placeName,
+        temperatureC: temp,
+        precipitationMm: precip,
+        windKmh: wind,
+        weatherCode: code,
+        ...status,
+        observedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      };
+      setCached(key, weather, 5 * 60 * 1000);
+      res.json({ weather });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch live weather right now.' });
+    }
+  });
+
+  app.get('/api/live/facilities', reportLimiter, async (req, res) => {
+    const coords = parseCoords(req.query.lat, req.query.lon);
+    if (!coords) {
+      res.status(400).json({ error: 'Valid latitude and longitude are required.' });
+      return;
+    }
+    const key = `fac:${coords.lat.toFixed(2)},${coords.lon.toFixed(2)}`;
+    const cached = getCached<{ facilities: unknown[]; placeName: string }>(key);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+    try {
+      const query = `[out:json][timeout:8];(
+        node["amenity"="hospital"](around:8000,${coords.lat},${coords.lon});
+        way["amenity"="hospital"](around:8000,${coords.lat},${coords.lon});
+        node["amenity"="police"](around:8000,${coords.lat},${coords.lon});
+        way["amenity"="police"](around:8000,${coords.lat},${coords.lon});
+        node["amenity"="fire_station"](around:8000,${coords.lat},${coords.lon});
+        way["amenity"="fire_station"](around:8000,${coords.lat},${coords.lon});
+        node["amenity"="shelter"](around:8000,${coords.lat},${coords.lon});
+        node["social_facility"="shelter"](around:8000,${coords.lat},${coords.lon});
+      );out center 40;`;
+      const [ovRes, placeName] = await Promise.all([
+        fetch('https://overpass-api.de/api/interpreter', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+            'User-Agent': 'CivicShield/1.0 (public-safety-portal)',
+          },
+          body: `data=${encodeURIComponent(query)}`,
+          signal: AbortSignal.timeout(9000),
+        }),
+        fetchPlaceName(coords.lat, coords.lon),
+      ]);
+      if (!ovRes.ok) {
+        res.status(502).json({ error: 'Live map directory is temporarily unavailable.' });
+        return;
+      }
+      const ovJson = (await ovRes.json()) as {
+        elements?: Array<{
+          id: number;
+          type: string;
+          lat?: number;
+          lon?: number;
+          center?: { lat: number; lon: number };
+          tags?: Record<string, string>;
+        }>;
+      };
+      const rawItems = (ovJson.elements ?? [])
+        .map((el) => {
+          const elLat = el.lat ?? el.center?.lat;
+          const elLon = el.lon ?? el.center?.lon;
+          const tags = el.tags ?? {};
+          const rawAmenity = tags.amenity || tags.social_facility || '';
+          const type: 'police' | 'fire' | 'hospital' | 'shelter' | null =
+            rawAmenity === 'hospital'
+              ? 'hospital'
+              : rawAmenity === 'police'
+              ? 'police'
+              : rawAmenity === 'fire_station'
+              ? 'fire'
+              : rawAmenity === 'shelter'
+              ? 'shelter'
+              : null;
+          if (!type || typeof elLat !== 'number' || typeof elLon !== 'number') return null;
+          const name = tags.name || tags['name:en'] || '';
+          if (!name) return null;
+          const dist = haversineKm(coords.lat, coords.lon, elLat, elLon);
+          const addrParts = [tags['addr:housenumber'], tags['addr:street'], tags['addr:city'] || tags['addr:suburb']].filter(Boolean);
+          const address = addrParts.length > 0 ? addrParts.join(' ') : `${elLat.toFixed(4)}, ${elLon.toFixed(4)}`;
+          return {
+            id: `osm-${el.type}-${el.id}`,
+            name,
+            type,
+            district: tags['addr:suburb'] || tags['addr:city'] || placeName.split(',')[0] || 'Nearby',
+            address,
+            phone: tags.phone || tags['contact:phone'] || '',
+            hours: tags.opening_hours || (type === 'shelter' ? 'Confirm availability' : 'Check hours'),
+            capacityNote: tags.emergency === 'yes' ? 'Emergency services available (OpenStreetMap)' : 'Live OpenStreetMap record',
+            lat: elLat,
+            lon: elLon,
+            distanceKm: Number(dist.toFixed(2)),
+            source: 'osm' as const,
+            x: 500,
+            y: 300,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .sort((a, b) => a.distanceKm - b.distanceKm)
+        .slice(0, 28);
+
+      // Project real GPS coordinates cleanly onto the 1000x600 SVG viewport around user coords
+      const maxKm = Math.max(2, ...rawItems.map((i) => i.distanceKm));
+      const scaleLon = Math.max(0.015, (maxKm / 111) / Math.max(0.2, Math.cos((coords.lat * Math.PI) / 180)));
+      const scaleLat = Math.max(0.015, maxKm / 111);
+
+      const projected = rawItems.map((item) => {
+        const dx = ((item.lon - coords.lon) / scaleLon) * 360;
+        const dy = -((item.lat - coords.lat) / scaleLat) * 210;
+        return {
+          ...item,
+          x: Math.round(Math.min(930, Math.max(70, 500 + dx))),
+          y: Math.round(Math.min(520, Math.max(70, 300 + dy))),
+        };
+      });
+
+      const payload = { facilities: projected, placeName };
+      setCached(key, payload, 10 * 60 * 1000);
+      res.json(payload);
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch nearby emergency stations right now.' });
+    }
+  });
+
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
@@ -1286,7 +1690,7 @@ async function startServer() {
   if (NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

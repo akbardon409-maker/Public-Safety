@@ -113,8 +113,32 @@ export interface SafetyFacility {
   phone: string;
   hours: string;
   capacityNote: string;
+  lat?: number | null;
+  lon?: number | null;
+  distanceKm?: number;
+  source?: 'osm' | 'db';
   x: number;
   y: number;
+}
+
+export interface LiveWeatherData {
+  lat: number;
+  lon: number;
+  placeName: string;
+  temperatureC: number;
+  precipitationMm: number;
+  windKmh: number;
+  weatherCode: number;
+  condition: string;
+  riskLevel: 'Normal' | 'Advisory' | 'Critical';
+  riskMessage: string;
+  observedAt: string;
+}
+
+export interface GeocodedPlace {
+  name: string;
+  lat: number;
+  lon: number;
 }
 
 export type IncidentCategory =

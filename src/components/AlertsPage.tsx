@@ -249,21 +249,29 @@ export function AlertsPage({
           {filteredAlerts.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
               <p className="text-base font-semibold text-slate-900">
-                No alerts match your current filters.
+                {alerts.length === 0
+                  ? 'No active safety advisories published yet.'
+                  : 'No alerts match your current filters.'}
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setCategoryFilter('All');
-                  setSeverityFilter('All');
-                  setDistrictFilter('All Districts');
-                  setSavedOnly(false);
-                  setQuery('');
-                }}
-                className="mt-4 cursor-pointer text-sm font-semibold text-blue-700 hover:underline"
-              >
-                Reset filters
-              </button>
+              {alerts.length === 0 ? (
+                <p className="mt-1.5 text-sm text-slate-500">
+                  New advisories published from the Admin Panel will appear here live.
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategoryFilter('All');
+                    setSeverityFilter('All');
+                    setDistrictFilter('All Districts');
+                    setSavedOnly(false);
+                    setQuery('');
+                  }}
+                  className="mt-4 cursor-pointer text-sm font-semibold text-blue-700 hover:underline"
+                >
+                  Reset filters
+                </button>
+              )}
             </div>
           ) : (
             <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white">

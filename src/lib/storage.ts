@@ -43,19 +43,11 @@ export const defaultFamilyCard: FamilySafetyCard = {
   allergies: '',
   medicalConditions: '',
   homeAddress: '',
-  meetingPoint: 'Nearest neighborhood park entrance / Elevated school gate',
+  meetingPoint: '',
   outOfAreaContact: '',
 };
 
-export const defaultContacts: EmergencyContact[] = [
-  {
-    id: 'c-seed-1',
-    name: 'Household Backup Contact',
-    relationship: 'Family',
-    phone: '+92 300 000 0000',
-    notes: 'Primary check-in contact during outages or severe weather',
-  },
-];
+export const defaultContacts: EmergencyContact[] = [];
 
 export const storage = {
   getUserReports: () => readJson<IncidentReport[]>(KEYS.reports, []),

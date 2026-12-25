@@ -238,7 +238,7 @@ export function ReportPage({
     e.preventDefault();
     const cleaned = trackCode.trim();
     if (!cleaned) {
-      setTrackError('Enter a reference code such as CS-2026-4108.');
+      setTrackError('Enter your incident reference code (e.g. from your submission receipt).');
       return;
     }
     setTrackError('');
@@ -698,8 +698,7 @@ export function ReportPage({
               Enter Incident Reference Code
             </label>
             <p className="mt-1 text-xs text-slate-500">
-              Try sample code <span className="font-mono font-semibold">CS-2026-4108</span> or
-              your own submitted code.
+              Use the reference code shown on your submitted report receipt to check live responder updates.
             </p>
             <div className="mt-4 flex flex-col gap-3 sm:flex-row">
               <div className="relative flex-1">
@@ -709,7 +708,7 @@ export function ReportPage({
                   type="text"
                   value={trackCode}
                   onChange={(e) => setTrackCode(e.target.value)}
-                  placeholder="CS-2026-4108"
+                  placeholder="CS-2026-XXXX"
                   className="w-full rounded-md border border-slate-300 py-2.5 pr-3 pl-9 font-mono text-sm uppercase text-slate-900 focus:border-blue-700 focus:outline-none"
                 />
               </div>

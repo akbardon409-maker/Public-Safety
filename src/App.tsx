@@ -12,11 +12,8 @@ import { SafetyMapPage } from './components/SafetyMapPage';
 import { SosModal } from './components/SosModal';
 import { Toast, type ToastMessage } from './components/Toast';
 import {
-  INITIAL_ALERTS,
-  INITIAL_COMMUNITY_REPORTS,
   PREPAREDNESS_GUIDES,
   REGION_PROFILES,
-  SAFETY_FACILITIES,
 } from './data/safetyData';
 import { api } from './lib/api';
 import { t } from './lib/i18n';
@@ -28,9 +25,11 @@ import type {
   FamilySafetyCard,
   IncidentReport,
   Lang,
+  LiveWeatherData,
   PageRoute,
   RegionCode,
   SafetyAlert,
+  SafetyFacility,
   SosLogEntry,
 } from './types/safety';
 
@@ -44,9 +43,18 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
 
-  // Server-backed live data (seeded initially for instant paint, then hydrated from Node.js API)
-  const [alerts, setAlerts] = useState<SafetyAlert[]>(INITIAL_ALERTS);
-  const [reports, setReports] = useState<IncidentReport[]>(INITIAL_COMMUNITY_REPORTS);
+  // Real server-backed live data (no hardcoded fake entries)
+  const [alerts, setAlerts] = useState<SafetyAlert[]>([]);
+  const [reports, setReports] = useState<IncidentReport[]>([]);
+  const [dbFacilities, setDbFacilities] = useState<SafetyFacility[]>([]);
+  const [liveFacilities, setLiveFacilities] = useState<SafetyFacility[]>([]);
+  const [liveWeather, setLiveWeather] = useState<LiveWeatherData | null>(null);
+  const [userLocation, setUserLocation] = useState<{
+    lat: number;
+    lon: number;
+    label: string;
+  } | null>(null);
+  const [loadingLive, setLoadingLive] = useState(false);
   const [myReportIds, setMyReportIds] = useState<string[]>([]);
 
   // Local household preferences
@@ -123,10 +131,76 @@ export default function App() {
     }
   }, []);
 
+  const refreshFacilities = useCallback(async () => {
+    try {
+      const res = await api.getFacilities();
+      setDbFacilities(res.facilities);
+    } catch {
+      // Keep current facilities on transient error
+    }
+  }, []);
+
+  const loadLiveArea = useCallback(
+    async (lat: number, lon: number, labelHint?: string) => {
+      setLoadingLive(true);
+      setUserLocation({
+        lat,
+        lon,
+        label: labelHint || `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
+      });
+      try {
+        const [wxResult, facResult] = await Promise.allSettled([
+          api.getLiveWeather(lat, lon),
+          api.getLiveNearbyFacilities(lat, lon),
+        ]);
+        let resolvedLabel = labelHint;
+        if (wxResult.status === 'fulfilled') {
+          setLiveWeather(wxResult.value.weather);
+          resolvedLabel = wxResult.value.weather.placeName;
+        }
+        if (facResult.status === 'fulfilled') {
+          setLiveFacilities(facResult.value.facilities);
+          if (!resolvedLabel) resolvedLabel = facResult.value.placeName;
+          notify(
+            `Loaded ${facResult.value.facilities.length} real nearby facilities.`,
+            'success'
+          );
+        } else {
+          notify('Weather loaded, but nearby station lookup timed out. Try again.', 'urgent');
+        }
+        if (resolvedLabel) {
+          setUserLocation({ lat, lon, label: resolvedLabel });
+        }
+      } finally {
+        setLoadingLive(false);
+      }
+    },
+    [notify]
+  );
+
+  const detectGpsLocation = useCallback(() => {
+    if (!navigator.geolocation) {
+      notify('GPS is unavailable in this browser. Search your city on the Safety Map.', 'urgent');
+      return;
+    }
+    setLoadingLive(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        void loadLiveArea(pos.coords.latitude, pos.coords.longitude);
+      },
+      () => {
+        setLoadingLive(false);
+        notify('Location permission declined. Search your city on the Safety Map instead.');
+      },
+      { timeout: 7000 }
+    );
+  }, [loadLiveArea, notify]);
+
   useEffect(() => {
     void refreshAlerts();
     void refreshReports();
-  }, [refreshAlerts, refreshReports]);
+    void refreshFacilities();
+  }, [refreshAlerts, refreshReports, refreshFacilities]);
 
   // Apply language, RTL direction, and accessibility text scale
   useEffect(() => {
@@ -176,6 +250,9 @@ export default function App() {
               });
             }
           }
+        } else if (data.type === 'facility_updated') {
+          void refreshFacilities();
+          setAdminRefreshKey((k) => k + 1);
         } else if (
           data.type === 'report_created' ||
           data.type === 'report_updated' ||
@@ -195,6 +272,7 @@ export default function App() {
     source.addEventListener('alert_created', handleLive as EventListener);
     source.addEventListener('alert_updated', handleLive as EventListener);
     source.addEventListener('alert_deleted', handleLive as EventListener);
+    source.addEventListener('facility_updated', handleLive as EventListener);
     source.addEventListener('report_created', handleLive as EventListener);
     source.addEventListener('report_updated', handleLive as EventListener);
     source.addEventListener('report_deleted', handleLive as EventListener);
@@ -204,7 +282,7 @@ export default function App() {
     return () => {
       source.close();
     };
-  }, [refreshAlerts, refreshReports, notify]);
+  }, [refreshAlerts, refreshReports, refreshFacilities, notify]);
 
   useEffect(() => {
     if (!authToken) {
@@ -411,6 +489,11 @@ export default function App() {
     [reports, myReportIds]
   );
 
+  const allFacilities = useMemo(
+    () => [...dbFacilities, ...liveFacilities],
+    [dbFacilities, liveFacilities]
+  );
+
   const totalChecklistCount = useMemo(
     () => PREPAREDNESS_GUIDES.reduce((acc, g) => acc + g.checklist.length, 0),
     []
@@ -435,6 +518,10 @@ export default function App() {
             region={region}
             alerts={alerts}
             reports={enrichedReports}
+            facilitiesCount={allFacilities.length}
+            liveWeather={liveWeather}
+            weatherLoading={loadingLive}
+            onDetectWeather={detectGpsLocation}
             checkedCount={checkedItemIds.length}
             totalChecklistCount={totalChecklistCount}
             lang={lang}
@@ -459,8 +546,12 @@ export default function App() {
 
         {route === 'map' && (
           <SafetyMapPage
-            facilities={SAFETY_FACILITIES}
+            facilities={allFacilities}
             reports={enrichedReports}
+            userLocation={userLocation}
+            loadingLive={loadingLive}
+            onSelectCoordinates={loadLiveArea}
+            onDetectGps={detectGpsLocation}
             onStartReportAt={handleStartReportAt}
             onNotify={notify}
           />

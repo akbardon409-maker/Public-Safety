@@ -95,6 +95,22 @@ export interface AuditLogEntry {
   createdAt: string;
 }
 
+export interface StoredFacility {
+  id: string;
+  name: string;
+  type: 'police' | 'fire' | 'hospital' | 'shelter';
+  district: string;
+  address: string;
+  phone: string;
+  hours: string;
+  capacityNote: string;
+  lat?: number | null;
+  lon?: number | null;
+  x: number;
+  y: number;
+  source: 'db';
+}
+
 export const DISTRICT_COORDS: Record<string, { x: number; y: number }> = {
   'Central Civic': { x: 485, y: 295 },
   'North Harbor': { x: 520, y: 120 },
@@ -248,9 +264,26 @@ export function getDb(): DatabaseSync {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS facilities (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('police','fire','hospital','shelter')),
+      district TEXT NOT NULL,
+      address TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      hours TEXT NOT NULL DEFAULT 'Open 24 hours',
+      capacity_note TEXT NOT NULL DEFAULT '',
+      lat REAL,
+      lon REAL,
+      map_x INTEGER NOT NULL DEFAULT 500,
+      map_y INTEGER NOT NULL DEFAULT 300,
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
     CREATE INDEX IF NOT EXISTS idx_reports_district ON reports(district);
     CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity);
+    CREATE INDEX IF NOT EXISTS idx_facilities_type ON facilities(type);
   `);
 
   migrateOrSeed(db);
@@ -259,6 +292,14 @@ export function getDb(): DatabaseSync {
 }
 
 function migrateOrSeed(db: DatabaseSync) {
+  // Remove legacy hardcoded sample/demo rows if present from earlier builds
+  db.prepare(
+    "DELETE FROM alerts WHERE id IN ('alt-101','alt-102','alt-103','alt-104','alt-105','alt-106') AND created_by IS NULL"
+  ).run();
+  db.prepare(
+    "DELETE FROM reports WHERE id IN ('rep-seed-1','rep-seed-2','rep-seed-3') AND owner_user_id IS NULL"
+  ).run();
+
   const alertCount = (db.prepare('SELECT COUNT(*) as c FROM alerts').get() as { c: number }).c;
   const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
 
@@ -284,6 +325,7 @@ function migrateOrSeed(db: DatabaseSync) {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       (legacy.alerts ?? []).forEach((a: StoredAlert, idx: number) => {
+        if (['alt-101','alt-102','alt-103','alt-104','alt-105','alt-106'].includes(a.id)) return;
         insertAlert.run(
           a.id, a.title, a.category, a.severity, a.district, a.issuedAt, a.expiresAt,
           a.summary, a.details, JSON.stringify(a.guidance ?? []), a.authority,
@@ -296,6 +338,7 @@ function migrateOrSeed(db: DatabaseSync) {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       (legacy.reports ?? []).forEach((r: StoredReport & { photoDataUrl?: string }, idx: number) => {
+        if (['rep-seed-1','rep-seed-2','rep-seed-3'].includes(r.id)) return;
         const photoFile = r.photoDataUrl ? savePhotoToDisk(r.photoDataUrl) : null;
         insertReport.run(
           r.id, r.referenceCode, r.ownerUserId ?? null, r.category, r.urgency,
@@ -305,208 +348,10 @@ function migrateOrSeed(db: DatabaseSync) {
           r.updatedAt ?? null, r.mapX ?? 485, r.mapY ?? 295, Date.now() - idx * 1000
         );
       });
-      return;
     } catch {
-      // Fall through to clean seed
+      // Continue with clean empty database
     }
   }
-
-  const now = Date.now();
-  const seedAlerts: StoredAlert[] = [
-    {
-      id: 'alt-101',
-      title: 'Heavy Rainfall and Flash-Flood Warning for Riverfront Lowlands',
-      category: 'Weather',
-      severity: 'Critical',
-      district: 'Riverfront',
-      issuedAt: 'Today, 14:20',
-      expiresAt: 'Tomorrow, 06:00',
-      summary:
-        'Intense rainfall up to 65 mm expected over the next 6 hours. Underpasses along Lower Canal Road may flood rapidly.',
-      details:
-        'Meteorological stations confirm a slow-moving storm cell tracking northeast across the Riverfront basin. Drainage crews are active at pump stations 3 and 7. Avoid non-essential travel through underpasses and ground-level parking lots near the river embankment.',
-      guidance: [
-        'Move vehicles parked in basement garages or near embankments to elevated streets.',
-        'Do not walk or drive through standing water deeper than ankle height.',
-        'Keep mobile phones charged and portable flashlights accessible in case of power interruption.',
-        'Monitor official shelter updates if residing in ground-floor units along Canal Boulevard.',
-      ],
-      authority: 'Municipal Disaster Management Office',
-    },
-    {
-      id: 'alt-102',
-      title: 'Major Intersection Closure on Westbridge Avenue Following Utility Main Repair',
-      category: 'Traffic',
-      severity: 'Advisory',
-      district: 'Westbridge',
-      issuedAt: 'Today, 12:45',
-      expiresAt: 'Today, 22:00',
-      summary:
-        'Eastbound lanes between 4th Street and Oak Terminal are closed for emergency water main excavation. Expect 20-minute delays.',
-      details:
-        'Municipal engineering teams isolated a high-pressure distribution line leak beneath the eastbound carriageway. Temporary barriers and traffic wardens are directing buses and commuter vehicles via Maple Bypass and North Ring Road.',
-      guidance: [
-        'Use Maple Bypass or North Ring Road for cross-town transit.',
-        'Emergency ambulance lanes remain open via the service corridor on 3rd Street.',
-        'Follow posted detour markers and reduce speed near active excavation crews.',
-      ],
-      authority: 'City Traffic & Roads Authority',
-    },
-    {
-      id: 'alt-103',
-      title: 'Temporary Air Quality Advisory — Elevated Particulate Levels',
-      category: 'Medical',
-      severity: 'Advisory',
-      district: 'Eastgate',
-      issuedAt: 'Today, 10:15',
-      expiresAt: 'Today, 23:30',
-      summary:
-        'Moderate-to-high dust and particulate readings recorded across Eastgate industrial corridors due to dry northwest winds.',
-      details:
-        'Local health clinics recommend limiting prolonged outdoor exertion for older adults, children, and residents with asthma or cardiovascular conditions until winds shift overnight.',
-      guidance: [
-        'Keep exterior windows and vents closed during peak afternoon wind gusts.',
-        'Wear a fitted particulate mask if walking or cycling along main freight roads.',
-        'Seek immediate medical attention if experiencing persistent shortness of breath.',
-      ],
-      authority: 'Public Health & Environment Desk',
-    },
-    {
-      id: 'alt-104',
-      title: 'Scheduled Nighttime Substation Maintenance Affecting Street Lighting',
-      category: 'Utility',
-      severity: 'Notice',
-      district: 'University Quarter',
-      issuedAt: 'Today, 09:00',
-      expiresAt: 'Tomorrow, 04:00',
-      summary:
-        'Brief voltage switching and dimmed corridor lighting between 01:00 and 03:30 near North Campus perimeter.',
-      details:
-        'Backup diesel generators will maintain power for campus health services and emergency call pillars. Additional community patrol units will be stationed at pedestrian crossings during the switching window.',
-      guidance: [
-        'Use well-lit primary walkways near Library Plaza when commuting late tonight.',
-        'Report any downed wires or prolonged outages beyond 04:00 to the electricity helpline.',
-      ],
-      authority: 'Metro Power Distribution',
-    },
-    {
-      id: 'alt-105',
-      title: 'Increased Evening Patrols Following Vehicle Break-In Reports',
-      category: 'Crime',
-      severity: 'Advisory',
-      district: 'North Harbor',
-      issuedAt: 'Yesterday, 19:30',
-      expiresAt: 'Next 72 Hours',
-      summary:
-        'Three unattended vehicles were targeted near Harbor Promenade lots between 20:00 and 23:00. Extra uniformed patrols deployed.',
-      details:
-        'District police officers are reviewing corridor CCTV footage and conducting visible foot patrols across public parking zones. Residents are urged to avoid leaving electronics or bags visible inside parked cars.',
-      guidance: [
-        'Park inside illuminated bays near staffed security kiosks whenever possible.',
-        'Lock doors manually and verify windows are fully closed before walking away.',
-        'Report suspicious loitering or tampering using the non-emergency line or incident form.',
-      ],
-      authority: 'District Police Community Safety Unit',
-    },
-    {
-      id: 'alt-106',
-      title: 'Community Blood Drive and Free First-Aid Orientation',
-      category: 'Medical',
-      severity: 'Notice',
-      district: 'Central Civic',
-      issuedAt: 'Yesterday, 11:00',
-      expiresAt: 'This Sunday, 17:00',
-      summary:
-        'Walk-in donor screening and 45-minute CPR awareness workshops open to residents at Civic Hall Pavilion.',
-      details:
-        'Hosted jointly by the Municipal General Hospital and Red Crescent volunteers. No prior registration is required; participants receive a pocket emergency resuscitation reference card.',
-      guidance: [
-        'Bring a valid photo ID and stay well hydrated prior to blood donation.',
-        'Workshops start on the hour between 10:00 and 16:00 in Ground Floor Room B.',
-      ],
-      authority: 'Civic Health Services',
-    },
-  ];
-
-  const insertAlert = db.prepare(`
-    INSERT INTO alerts (id, title, category, severity, district, issued_at, expires_at, summary, details, guidance_json, authority, created_by, sort_ts)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  seedAlerts.forEach((a, idx) => {
-    insertAlert.run(
-      a.id, a.title, a.category, a.severity, a.district, a.issuedAt, a.expiresAt,
-      a.summary, a.details, JSON.stringify(a.guidance), a.authority, null, now - idx * 1000
-    );
-  });
-
-  const seedReports: StoredReport[] = [
-    {
-      id: 'rep-seed-1',
-      referenceCode: 'CS-2026-4108',
-      category: 'Road Hazard',
-      urgency: 'Urgent',
-      location: 'Lower Canal Underpass, Lane 2',
-      district: 'Riverfront',
-      occurredAt: '2026-12-24T13:45',
-      createdAt: 'Today, 13:52',
-      description:
-        'Storm drain grate partially blocked with debris causing standing water across the right turn lane.',
-      anonymous: true,
-      status: 'Dispatched',
-      adminNote: 'Drainage response team dispatched with clearing pump.',
-      updatedAt: 'Today, 14:10',
-      mapX: 505,
-      mapY: 485,
-    },
-    {
-      id: 'rep-seed-2',
-      referenceCode: 'CS-2026-4104',
-      category: 'Streetlight or Infrastructure',
-      urgency: 'Routine',
-      location: 'Footbridge West Ramp near Library',
-      district: 'University Quarter',
-      occurredAt: '2026-12-23T21:15',
-      createdAt: 'Yesterday, 21:24',
-      description:
-        'Three consecutive pedestrian walkway lamps are out along the sloped exit ramp.',
-      anonymous: false,
-      reporterName: 'Tariq Mahmood',
-      status: 'Under Review',
-      adminNote: 'Assigned to municipal electrical maintenance queue.',
-      updatedAt: 'Today, 09:30',
-      mapX: 335,
-      mapY: 185,
-    },
-    {
-      id: 'rep-seed-3',
-      referenceCode: 'CS-2026-4099',
-      category: 'Suspicious Activity',
-      urgency: 'Urgent',
-      location: 'Harbor Promenade Parking Lot B',
-      district: 'North Harbor',
-      occurredAt: '2026-12-23T20:10',
-      createdAt: 'Yesterday, 20:18',
-      description:
-        'Individual checking locked car handles near the far east exit stairs.',
-      anonymous: true,
-      status: 'Submitted',
-      mapX: 615,
-      mapY: 145,
-    },
-  ];
-
-  const insertReport = db.prepare(`
-    INSERT INTO reports (id, reference_code, owner_user_id, category, urgency, location, district, occurred_at, created_at, description, anonymous, reporter_name, reporter_phone, reporter_email, photo_filename, status, admin_note, updated_at, map_x, map_y, sort_ts)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  seedReports.forEach((r, idx) => {
-    insertReport.run(
-      r.id, r.referenceCode, null, r.category, r.urgency, r.location, r.district,
-      r.occurredAt, r.createdAt, r.description, r.anonymous ? 1 : 0,
-      r.reporterName ?? null, null, null, null, r.status, r.adminNote ?? null,
-      r.updatedAt ?? null, r.mapX, r.mapY, now - idx * 1000
-    );
-  });
 }
 
 // --- Row Mappers ---
@@ -623,6 +468,24 @@ export function toAdminReport(report: StoredReport) {
     reporterPhone: report.anonymous ? undefined : report.reporterPhone ?? undefined,
     reporterEmail: report.anonymous ? undefined : report.reporterEmail ?? undefined,
     ownerUserId: report.ownerUserId ?? undefined,
+  };
+}
+
+export function mapFacilityRow(row: Record<string, unknown>): StoredFacility {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    type: row.type as StoredFacility['type'],
+    district: String(row.district),
+    address: String(row.address),
+    phone: String(row.phone ?? ''),
+    hours: String(row.hours ?? 'Open 24 hours'),
+    capacityNote: String(row.capacity_note ?? ''),
+    lat: row.lat !== null && row.lat !== undefined ? Number(row.lat) : null,
+    lon: row.lon !== null && row.lon !== undefined ? Number(row.lon) : null,
+    x: Number(row.map_x ?? 500),
+    y: Number(row.map_y ?? 300),
+    source: 'db',
   };
 }
 

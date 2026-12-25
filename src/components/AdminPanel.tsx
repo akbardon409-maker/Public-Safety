@@ -19,13 +19,15 @@ import type {
   AlertSeverity,
   AuditLogEntry,
   AuthUser,
+  FacilityType,
   IncidentReport,
   ReportStatus,
   SafetyAlert,
+  SafetyFacility,
   StoredSubscriptionRecord,
 } from '../types/safety';
 
-type AdminTab = 'overview' | 'reports' | 'alerts' | 'users' | 'sos' | 'audit' | 'security';
+type AdminTab = 'overview' | 'reports' | 'alerts' | 'facilities' | 'users' | 'sos' | 'audit' | 'security';
 
 interface AdminPanelProps {
   token: string;
@@ -66,6 +68,7 @@ export function AdminPanel({
   const [subscriptions, setSubscriptions] = useState<StoredSubscriptionRecord[]>([]);
   const [sosLogs, setSosLogs] = useState<AdminSosLogEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [facilities, setFacilities] = useState<SafetyFacility[]>([]);
 
   const [reportFilter, setReportFilter] = useState<'All' | ReportStatus>('All');
   const [reportSearch, setReportSearch] = useState('');
@@ -86,6 +89,16 @@ export function AdminPanel({
   const [alertAuthority, setAlertAuthority] = useState('CivicShield Operations Desk');
   const [alertError, setAlertError] = useState('');
 
+  // Create real facility form
+  const [facName, setFacName] = useState('');
+  const [facType, setFacType] = useState<FacilityType>('hospital');
+  const [facDistrict, setFacDistrict] = useState('Central Civic');
+  const [facAddress, setFacAddress] = useState('');
+  const [facPhone, setFacPhone] = useState('');
+  const [facHours, setFacHours] = useState('Open 24 hours');
+  const [facNote, setFacNote] = useState('');
+  const [facError, setFacError] = useState('');
+
   // 2FA setup state
   const [setupSecret, setSetupSecret] = useState<string | null>(null);
   const [setupUri, setSetupUri] = useState<string | null>(null);
@@ -96,13 +109,14 @@ export function AdminPanel({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, reps, usrs, subs, sos, aud] = await Promise.all([
+      const [ov, reps, usrs, subs, sos, aud, facs] = await Promise.all([
         api.adminOverview(token),
         api.adminReports(token),
         api.adminUsers(token),
         api.adminSubscriptions(token),
         api.adminSosLogs(token),
         api.adminAuditLogs(token),
+        api.getFacilities(),
       ]);
       setOverview(ov);
       setReports(reps.reports);
@@ -110,6 +124,7 @@ export function AdminPanel({
       setSubscriptions(subs.subscriptions);
       setSosLogs(sos.sosLogs);
       setAuditLogs(aud.auditLogs);
+      setFacilities(facs.facilities);
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         onNotify('Admin session expired. Please sign in again.', 'urgent');
@@ -252,6 +267,43 @@ export function AdminPanel({
     }
   };
 
+  const handleAddFacility = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFacError('');
+    try {
+      await api.adminCreateFacility(
+        {
+          name: facName.trim(),
+          type: facType,
+          district: facDistrict,
+          address: facAddress.trim(),
+          phone: facPhone.trim(),
+          hours: facHours.trim() || 'Open 24 hours',
+          capacityNote: facNote.trim(),
+        },
+        token
+      );
+      setFacName('');
+      setFacAddress('');
+      setFacPhone('');
+      setFacNote('');
+      await loadAll();
+      onNotify('Real safety facility saved to database.', 'success');
+    } catch (err) {
+      setFacError(err instanceof Error ? err.message : 'Unable to save facility.');
+    }
+  };
+
+  const handleDeleteFacility = async (id: string) => {
+    try {
+      await api.adminDeleteFacility(id, token);
+      await loadAll();
+      onNotify('Facility deleted.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Delete failed.', 'urgent');
+    }
+  };
+
   const exportReportsCsv = () => {
     downloadCsv(
       'civicshield-reports.csv',
@@ -316,6 +368,7 @@ export function AdminPanel({
     { id: 'overview', label: 'Overview & Analytics' },
     { id: 'reports', label: `Reports (${reports.length})` },
     { id: 'alerts', label: `Alerts (${alerts.length})` },
+    { id: 'facilities', label: `Facilities (${facilities.length})` },
     { id: 'users', label: `Citizens (${users.filter((u) => u.role === 'citizen').length})` },
     { id: 'sos', label: 'SOS & Subs' },
     { id: 'audit', label: 'Audit Log' },
@@ -1154,6 +1207,135 @@ export function AdminPanel({
                 </button>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'facilities' && (
+        <div className="mt-8 grid grid-cols-1 gap-8 lg:grid-cols-12">
+          <form
+            onSubmit={(e) => void handleAddFacility(e)}
+            className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 lg:col-span-5"
+          >
+            <h2 className="font-display text-lg font-bold text-slate-900">
+              Add Verified Local Facility
+            </h2>
+            <p className="text-xs text-slate-500">
+              Save real police stations, hospitals, fire stations, or shelters into SQLite. They appear alongside live OpenStreetMap listings.
+            </p>
+            <input
+              type="text"
+              required
+              value={facName}
+              onChange={(e) => setFacName(e.target.value)}
+              placeholder="Official station / hospital name"
+              className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <select
+                value={facType}
+                onChange={(e) => setFacType(e.target.value as FacilityType)}
+                className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+              >
+                <option value="hospital">Hospital</option>
+                <option value="police">Police</option>
+                <option value="fire">Fire Station</option>
+                <option value="shelter">Shelter</option>
+              </select>
+              <select
+                value={facDistrict}
+                onChange={(e) => setFacDistrict(e.target.value)}
+                className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+              >
+                {DISTRICTS.filter((d) => d !== 'All Districts').map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <input
+              type="text"
+              required
+              value={facAddress}
+              onChange={(e) => setFacAddress(e.target.value)}
+              placeholder="Real street address"
+              className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="tel"
+                value={facPhone}
+                onChange={(e) => setFacPhone(e.target.value)}
+                placeholder="Direct phone"
+                className="rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900"
+              />
+              <input
+                type="text"
+                value={facHours}
+                onChange={(e) => setFacHours(e.target.value)}
+                placeholder="Hours (e.g. Open 24 hours)"
+                className="rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900"
+              />
+            </div>
+            <input
+              type="text"
+              value={facNote}
+              onChange={(e) => setFacNote(e.target.value)}
+              placeholder="Services / readiness note (optional)"
+              className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900"
+            />
+            {facError && (
+              <p className="text-xs font-semibold text-red-700" role="alert">
+                {facError}
+              </p>
+            )}
+            <button
+              type="submit"
+              className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+            >
+              <Plus className="h-4 w-4" />
+              Save Facility
+            </button>
+          </form>
+
+          <div className="rounded-xl border border-slate-200 bg-white lg:col-span-7">
+            <div className="border-b border-slate-200 px-6 py-4">
+              <h2 className="font-display text-lg font-bold text-slate-900">
+                Saved Database Facilities ({facilities.length})
+              </h2>
+            </div>
+            {facilities.length === 0 ? (
+              <p className="px-6 py-12 text-center text-sm text-slate-500">
+                No custom facilities added yet. Users can still discover real nearby stations live from OpenStreetMap on the Safety Map.
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-200">
+                {facilities.map((fac) => (
+                  <li key={fac.id} className="flex items-start justify-between gap-4 px-6 py-4">
+                    <div>
+                      <p className="text-xs font-semibold capitalize text-blue-700">
+                        {fac.type} · {fac.district}
+                      </p>
+                      <p className="mt-0.5 text-sm font-bold text-slate-900">{fac.name}</p>
+                      <p className="mt-0.5 text-xs text-slate-600">
+                        {fac.address}
+                        {fac.phone ? ` · ${fac.phone}` : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteFacility(fac.id)}
+                      aria-label={`Delete ${fac.name}`}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </div>
       )}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Copy, LocateFixed, PhoneCall, ShieldAlert, X } from 'lucide-react';
 import { REGION_PROFILES } from '../data/safetyData';
+import { api } from '../lib/api';
 import type {
   EmergencyContact,
   RegionCode,
@@ -30,7 +31,7 @@ export function SosModal({
 }: SosModalProps) {
   const [holdProgress, setHoldProgress] = useState(0);
   const [holding, setHolding] = useState(false);
-  const [locationText, setLocationText] = useState('Central Civic District (Demo Location)');
+  const [locationText, setLocationText] = useState('');
   const [sosNote, setSosNote] = useState('Need immediate assistance. Please call me right away.');
   const [timerSecondsLeft, setTimerSecondsLeft] = useState<number | null>(null);
   const [timerPresetMin, setTimerPresetMin] = useState(15);
@@ -98,7 +99,7 @@ export function SosModal({
       id: `sos-${Date.now()}`,
       triggeredAt: new Date().toLocaleString(),
       regionCode,
-      locationLabel: locationText,
+      locationLabel: locationText.trim() || 'Location not specified',
       note: sosNote.trim() || 'Emergency check-in triggered.',
     };
     onLogSos(entry);
@@ -127,11 +128,19 @@ export function SosModal({
       return;
     }
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const lat = pos.coords.latitude.toFixed(5);
-        const lng = pos.coords.longitude.toFixed(5);
-        setLocationText(`GPS ${lat}, ${lng}`);
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        setLocationText(`GPS ${lat.toFixed(5)}, ${lng.toFixed(5)}`);
         onNotify('Coordinates attached to your emergency share message.', 'success');
+        try {
+          const res = await api.reverseGeocode(lat, lng);
+          if (res.placeName) {
+            setLocationText(`${res.placeName} (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
+          }
+        } catch {
+          // Keep raw GPS coordinates
+        }
       },
       () => {
         onNotify('Location permission declined. You can type a landmark or street address.');

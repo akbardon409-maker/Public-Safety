@@ -6,12 +6,16 @@ import type {
   AuditLogEntry,
   AuthStatus,
   AuthUser,
+  FacilityType,
+  GeocodedPlace,
   IncidentCategory,
   IncidentReport,
   IncidentUrgency,
+  LiveWeatherData,
   RegionCode,
   ReportStatus,
   SafetyAlert,
+  SafetyFacility,
   StoredSubscriptionRecord,
   UserStatus,
 } from '../types/safety';
@@ -270,4 +274,51 @@ export const api = {
 
   adminAuditLogs: (token: string) =>
     request<{ auditLogs: AuditLogEntry[] }>('/api/admin/audit-logs', { token }),
+
+  // --- Real Facilities & Live Open Data ---
+  getFacilities: () => request<{ facilities: SafetyFacility[] }>('/api/facilities'),
+
+  getLiveWeather: (lat: number, lon: number) =>
+    request<{ weather: LiveWeatherData }>(
+      `/api/live/weather?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`
+    ),
+
+  searchLocations: (q: string) =>
+    request<{ places: GeocodedPlace[] }>(`/api/live/geocode?q=${encodeURIComponent(q)}`),
+
+  reverseGeocode: (lat: number, lon: number) =>
+    request<{ placeName: string }>(
+      `/api/live/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`
+    ),
+
+  getLiveNearbyFacilities: (lat: number, lon: number) =>
+    request<{ facilities: SafetyFacility[]; placeName: string }>(
+      `/api/live/facilities?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`
+    ),
+
+  adminCreateFacility: (
+    body: {
+      name: string;
+      type: FacilityType;
+      district: string;
+      address: string;
+      phone?: string;
+      hours?: string;
+      capacityNote?: string;
+      lat?: number;
+      lon?: number;
+    },
+    token: string
+  ) =>
+    request<{ facility: SafetyFacility }>('/api/admin/facilities', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      token,
+    }),
+
+  adminDeleteFacility: (id: string, token: string) =>
+    request<{ ok: boolean }>(`/api/admin/facilities/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      token,
+    }),
 };

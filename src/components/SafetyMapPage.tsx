@@ -6,15 +6,19 @@ import {
   ExternalLink,
   Flame,
   Hospital,
+  LocateFixed,
   Minus,
   PhoneCall,
   Plus,
   RotateCcw,
+  Search,
   Shield,
 } from 'lucide-react';
 import { DISTRICTS } from '../data/safetyData';
+import { api } from '../lib/api';
 import type {
   FacilityType,
+  GeocodedPlace,
   IncidentReport,
   SafetyFacility,
 } from '../types/safety';
@@ -22,6 +26,10 @@ import type {
 interface SafetyMapPageProps {
   facilities: SafetyFacility[];
   reports: IncidentReport[];
+  userLocation: { lat: number; lon: number; label: string } | null;
+  loadingLive: boolean;
+  onSelectCoordinates: (lat: number, lon: number, labelHint?: string) => Promise<void>;
+  onDetectGps: () => void;
   onStartReportAt: (district: string, location: string) => void;
   onNotify: (text: string, tone?: 'neutral' | 'success' | 'urgent') => void;
 }
@@ -43,11 +51,16 @@ const LAYER_META: {
 
 type SelectedMarker =
   | { kind: 'facility'; data: SafetyFacility }
-  | { kind: 'incident'; data: IncidentReport };
+  | { kind: 'incident'; data: IncidentReport }
+  | null;
 
 export function SafetyMapPage({
   facilities,
   reports,
+  userLocation,
+  loadingLive,
+  onSelectCoordinates,
+  onDetectGps,
   onStartReportAt,
   onNotify,
 }: SafetyMapPageProps) {
@@ -60,13 +73,12 @@ export function SafetyMapPage({
   ]);
   const [districtFilter, setDistrictFilter] = useState('All Districts');
   const [zoom, setZoom] = useState(1);
-  const [userPos, setUserPos] = useState<{ x: number; y: number; label: string } | null>(
-    null
-  );
-  const [selected, setSelected] = useState<SelectedMarker>({
-    kind: 'facility',
-    data: facilities[0],
-  });
+  const [selected, setSelected] = useState<SelectedMarker>(null);
+
+  // Real city/area search via Nominatim proxy
+  const [cityQuery, setCityQuery] = useState('');
+  const [searchingCity, setSearchingCity] = useState(false);
+  const [cityResults, setCityResults] = useState<GeocodedPlace[]>([]);
 
   const toggleLayer = (key: LayerKey) => {
     setActiveLayers((prev) =>
@@ -74,59 +86,46 @@ export function SafetyMapPage({
     );
   };
 
-  const findNearest = (type: FacilityType) => {
-    const origin = userPos ?? { x: 485, y: 295, label: 'Central Civic (Demo Origin)' };
-    if (!userPos) setUserPos(origin);
-    const candidates = facilities.filter((f) => f.type === type);
-    if (candidates.length === 0) return;
-    let best = candidates[0];
-    let bestDist = Infinity;
-    for (const c of candidates) {
-      const d = Math.hypot(c.x - origin.x, c.y - origin.y);
-      if (d < bestDist) {
-        bestDist = d;
-        best = c;
-      }
-    }
-    if (!activeLayers.includes(type)) {
-      setActiveLayers((prev) => [...prev, type]);
-    }
-    setDistrictFilter('All Districts');
-    setSelected({ kind: 'facility', data: best });
-    onNotify(`Nearest ${type}: ${best.name} (~${Math.max(0.3, bestDist / 90).toFixed(1)} km)`, 'success');
-  };
-
-  const useMyLocation = () => {
-    if (!navigator.geolocation) {
-      setUserPos({ x: 485, y: 295, label: 'Central Civic (Demo Origin)' });
-      onNotify('GPS unavailable — centered at Central Civic.');
+  const handleCitySearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = cityQuery.trim();
+    if (q.length < 2) {
+      onNotify('Type a city or area name to search real nearby emergency stations.');
       return;
     }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        // Map coordinates deterministically inside city schematic bounds for display
-        const x = Math.round(200 + (Math.abs(pos.coords.longitude * 1000) % 600));
-        const y = Math.round(120 + (Math.abs(pos.coords.latitude * 1000) % 360));
-        setUserPos({
-          x,
-          y,
-          label: `GPS ${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}`,
-        });
-        onNotify('Your location pin has been placed on the map.', 'success');
-      },
-      () => {
-        setUserPos({ x: 485, y: 295, label: 'Central Civic (Demo Origin)' });
-        onNotify('GPS permission declined — using Central Civic as reference point.');
-      },
-      { timeout: 5000 }
-    );
+    setSearchingCity(true);
+    setCityResults([]);
+    try {
+      const res = await api.searchLocations(q);
+      setCityResults(res.places);
+      if (res.places.length === 0) {
+        onNotify('No matching places found. Try a broader city name.');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Location search failed.', 'urgent');
+    } finally {
+      setSearchingCity(false);
+    }
+  };
+
+  const chooseCity = async (place: GeocodedPlace) => {
+    setCityResults([]);
+    setCityQuery(place.name.split(',').slice(0, 2).join(','));
+    setSelected(null);
+    await onSelectCoordinates(place.lat, place.lon, place.name.split(',').slice(0, 2).join(','));
   };
 
   const visibleFacilities = useMemo(
     () =>
       facilities.filter((f) => {
         if (!activeLayers.includes(f.type)) return false;
-        if (districtFilter !== 'All Districts' && f.district !== districtFilter) return false;
+        if (
+          districtFilter !== 'All Districts' &&
+          f.source === 'db' &&
+          f.district !== districtFilter
+        ) {
+          return false;
+        }
         return true;
       }),
     [facilities, activeLayers, districtFilter]
@@ -141,6 +140,41 @@ export function SafetyMapPage({
       }),
     [reports, activeLayers, districtFilter]
   );
+
+  const activeSelected: SelectedMarker =
+    selected ??
+    (visibleFacilities[0]
+      ? { kind: 'facility', data: visibleFacilities[0] }
+      : visibleReports[0]
+      ? { kind: 'incident', data: visibleReports[0] }
+      : null);
+
+  const findNearest = (type: FacilityType) => {
+    if (!userLocation) {
+      onDetectGps();
+      return;
+    }
+    const candidates = facilities.filter((f) => f.type === type);
+    if (candidates.length === 0) {
+      onNotify(`No ${type} stations found within 8 km of your selected area.`);
+      return;
+    }
+    const sorted = [...candidates].sort((a, b) => {
+      const da = a.distanceKm ?? Math.hypot(a.x - 500, a.y - 300);
+      const db = b.distanceKm ?? Math.hypot(b.x - 500, b.y - 300);
+      return da - db;
+    });
+    const best = sorted[0];
+    if (!activeLayers.includes(type)) {
+      setActiveLayers((prev) => [...prev, type]);
+    }
+    setDistrictFilter('All Districts');
+    setSelected({ kind: 'facility', data: best });
+    onNotify(
+      `Nearest ${type}: ${best.name}${best.distanceKm !== undefined ? ` (${best.distanceKm} km)` : ''}`,
+      'success'
+    );
+  };
 
   const copyAddress = async (text: string) => {
     try {
@@ -170,23 +204,34 @@ export function SafetyMapPage({
     }
   };
 
+  const directionsHref = (f: SafetyFacility) => {
+    const destination =
+      typeof f.lat === 'number' && typeof f.lon === 'number'
+        ? `${f.lat},${f.lon}`
+        : `${f.name}, ${f.address}`;
+    const origin = userLocation ? `&origin=${userLocation.lat},${userLocation.lon}` : '';
+    return `https://www.google.com/maps/dir/?api=1${origin}&destination=${encodeURIComponent(
+      destination
+    )}`;
+  };
+
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8 lg:py-12">
       <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end">
         <div>
-          <p className="text-xs font-semibold text-blue-700">Interactive City Zones</p>
+          <p className="text-xs font-semibold text-blue-700">Live OpenStreetMap Directory</p>
           <h1 className="font-display mt-2 text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
-            Neighborhood Safety Map
+            Nearby Safety Map
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600 sm:text-base">
-            Locate nearest police precincts, fire stations, hospitals, and shelters with
-            one-tap routing and directions.
+            Use your real GPS location or search any city to discover actual hospitals,
+            police stations, fire brigades, and shelters within 8 km — plus live submitted incidents.
           </p>
         </div>
         <select
           value={districtFilter}
           onChange={(e) => setDistrictFilter(e.target.value)}
-          aria-label="Filter map by district"
+          aria-label="Filter incidents by district"
           className="self-start rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-700 focus:outline-none sm:self-auto"
         >
           {DISTRICTS.map((d) => (
@@ -197,29 +242,74 @@ export function SafetyMapPage({
         </select>
       </div>
 
-      {/* Nearest Help Quick Row */}
-      <div className="mt-5 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3">
-        <span className="px-2 text-xs font-semibold text-slate-600">Find Nearest:</span>
-        <button
-          type="button"
-          onClick={useMyLocation}
-          className="cursor-pointer whitespace-nowrap rounded-md border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
-        >
-          {userPos ? 'Update My GPS' : 'Use My GPS'}
-        </button>
-        {(['hospital', 'police', 'fire', 'shelter'] as FacilityType[]).map((type) => (
+      {/* Real Location Search + GPS + Nearest Quick Row */}
+      <div className="mt-5 space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+        <div className="flex flex-col gap-3 md:flex-row md:items-center">
+          <form onSubmit={(e) => void handleCitySearch(e)} className="relative flex flex-1 gap-2">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={cityQuery}
+                onChange={(e) => setCityQuery(e.target.value)}
+                placeholder="Search real city or area (e.g., Lahore, Karachi, London)"
+                aria-label="Search city or area"
+                className="w-full rounded-md border border-slate-300 py-2 pr-3 pl-9 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
+              />
+              {cityResults.length > 0 && (
+                <ul className="absolute right-0 left-0 z-20 mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
+                  {cityResults.map((place) => (
+                    <li key={`${place.lat}-${place.lon}`}>
+                      <button
+                        type="button"
+                        onClick={() => void chooseCity(place)}
+                        className="w-full cursor-pointer border-b border-slate-100 px-3.5 py-2.5 text-left text-xs text-slate-800 hover:bg-slate-50 last:border-b-0"
+                      >
+                        {place.name}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <button
+              type="submit"
+              disabled={searchingCity}
+              className="cursor-pointer whitespace-nowrap rounded-md bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              {searchingCity ? 'Searching...' : 'Search Area'}
+            </button>
+          </form>
+
           <button
-            key={type}
             type="button"
-            onClick={() => findNearest(type)}
-            className="cursor-pointer whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium capitalize text-slate-800 hover:bg-slate-100"
+            onClick={onDetectGps}
+            disabled={loadingLive}
+            className="inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60"
           >
-            Nearest {type}
+            <LocateFixed className="h-3.5 w-3.5" />
+            {loadingLive ? 'Loading Nearby...' : 'Use My GPS'}
           </button>
-        ))}
-        {userPos && (
-          <span className="ml-auto px-2 text-xs text-slate-500">{userPos.label}</span>
-        )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+          <span className="px-1 text-xs font-semibold text-slate-600">Find Nearest:</span>
+          {(['hospital', 'police', 'fire', 'shelter'] as FacilityType[]).map((type) => (
+            <button
+              key={type}
+              type="button"
+              onClick={() => findNearest(type)}
+              className="cursor-pointer whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium capitalize text-slate-800 hover:bg-slate-100"
+            >
+              Nearest {type}
+            </button>
+          ))}
+          {userLocation && (
+            <span className="ml-auto truncate px-2 text-xs text-slate-500">
+              Center: {userLocation.label}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Layer Toggles */}
@@ -250,7 +340,7 @@ export function SafetyMapPage({
         </div>
 
         <span className="text-xs text-slate-500 tabular-nums">
-          {visibleFacilities.length} facilities · {visibleReports.length} incidents shown
+          {visibleFacilities.length} real facilities · {visibleReports.length} incidents shown
         </span>
       </div>
 
@@ -259,7 +349,7 @@ export function SafetyMapPage({
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white lg:col-span-8">
           <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2.5">
             <span className="text-xs font-medium text-slate-600">
-              Civic Schematic Zone Map · Click any marker for details
+              Live Relative Radar Map (8 km radius around selected coordinates)
             </span>
             <div className="flex items-center gap-1">
               <button
@@ -300,13 +390,12 @@ export function SafetyMapPage({
               <svg
                 viewBox="0 0 1000 600"
                 role="img"
-                aria-label="Interactive city safety map displaying stations, hospitals, shelters, and reported incidents"
+                aria-label="Interactive nearby safety map displaying real OpenStreetMap stations and reported incidents"
                 className="h-full w-full select-none"
               >
-                {/* Land base */}
-                <rect width="1000" height="600" fill="#eef2f6" />
+                <rect width="1000" height="600" fill="#f1f5f9" />
 
-                {/* Subtle grid blocks */}
+                {/* Subtle grid lines */}
                 <g stroke="#e2e8f0" strokeWidth="1">
                   {Array.from({ length: 19 }).map((_, i) => (
                     <line key={`v-${i}`} x1={(i + 1) * 50} y1="0" x2={(i + 1) * 50} y2="600" />
@@ -316,91 +405,38 @@ export function SafetyMapPage({
                   ))}
                 </g>
 
-                {/* Parks / green zones */}
-                <rect x="90" y="90" width="130" height="90" rx="12" fill="#dcfce7" />
-                <rect x="640" y="135" width="110" height="95" rx="12" fill="#dcfce7" />
-                <rect x="370" y="210" width="90" height="65" rx="10" fill="#dcfce7" />
-
-                {/* Riverfront Canal */}
-                <path
-                  d="M 0 510 C 180 480, 320 535, 500 505 C 680 475, 830 520, 1000 470 L 1000 555 C 830 595, 680 550, 500 578 C 320 602, 180 545, 0 575 Z"
-                  fill="#bfdbfe"
-                  opacity="0.8"
-                />
-
-                {/* North Harbor Waterline */}
-                <path
-                  d="M 380 0 L 1000 0 L 1000 72 C 850 65, 720 82, 580 62 C 470 46, 420 26, 380 0 Z"
-                  fill="#bfdbfe"
-                  opacity="0.8"
-                />
-
-                {/* Major Arterial Roads */}
-                <g stroke="#ffffff" strokeWidth="14" strokeLinecap="round" fill="none">
-                  <path d="M 0 285 L 1000 285" />
-                  <path d="M 485 0 L 485 600" />
-                  <path d="M 225 0 L 225 600" />
-                  <path d="M 760 65 L 760 600" />
-                  <path d="M 0 150 Q 500 185 1000 150" />
-                  <path d="M 0 420 Q 485 450 1000 400" />
+                {/* Compass Axes & Distance Rings centered at (500, 300) */}
+                <g fill="none" stroke="#cbd5e1" strokeWidth="1.25" strokeDasharray="6 6">
+                  <circle cx="500" cy="300" r="105" />
+                  <circle cx="500" cy="300" r="210" />
+                  <circle cx="500" cy="300" r="320" />
                 </g>
-                <g stroke="#cbd5e1" strokeWidth="1.5" strokeDasharray="8 8" fill="none">
-                  <path d="M 0 285 L 1000 285" />
-                  <path d="M 485 0 L 485 600" />
+                <g stroke="#cbd5e1" strokeWidth="1">
+                  <line x1="500" y1="24" x2="500" y2="576" />
+                  <line x1="30" y1="300" x2="970" y2="300" />
                 </g>
-
-                {/* District Labels */}
-                <g
-                  fill="#64748b"
-                  fontSize="12"
-                  fontWeight="600"
-                  letterSpacing="0.06em"
-                  fontFamily="Public Sans, system-ui, sans-serif"
-                >
-                  <text x="115" y="132">UNIVERSITY QUARTER</text>
-                  <text x="530" y="92">NORTH HARBOR</text>
-                  <text x="85" y="340">WESTBRIDGE</text>
-                  <text x="415" y="380">CENTRAL CIVIC</text>
-                  <text x="815" y="340">EASTGATE</text>
-                  <text x="415" y="542" fill="#1e3a8a">RIVERFRONT CANAL</text>
+                <g fill="#64748b" fontSize="11" fontWeight="600" textAnchor="middle">
+                  <text x="500" y="18">NORTH</text>
+                  <text x="500" y="592">SOUTH</text>
+                  <text x="975" y="294" textAnchor="end">EAST</text>
+                  <text x="25" y="294" textAnchor="start">WEST</text>
                 </g>
-
-                {/* Flood Watch Highlight */}
-                <rect
-                  x="335"
-                  y="430"
-                  width="270"
-                  height="88"
-                  rx="14"
-                  fill="#ef4444"
-                  fillOpacity="0.09"
-                  stroke="#dc2626"
-                  strokeWidth="1.5"
-                  strokeDasharray="6 4"
-                />
-                <text
-                  x="470"
-                  y="448"
-                  textAnchor="middle"
-                  fill="#b91c1c"
-                  fontSize="11"
-                  fontWeight="600"
-                >
-                  Flood Advisory Zone
-                </text>
 
                 {/* Active Route Line + Distance Label */}
-                {userPos && selected.kind === 'facility' && (() => {
-                  const fx = selected.data.x;
-                  const fy = selected.data.y;
-                  const mx = (userPos.x + fx) / 2;
-                  const my = (userPos.y + fy) / 2;
-                  const approxKm = Math.max(0.3, Math.hypot(fx - userPos.x, fy - userPos.y) / 90).toFixed(1);
+                {userLocation && activeSelected?.kind === 'facility' && (() => {
+                  const fx = activeSelected.data.x;
+                  const fy = activeSelected.data.y;
+                  const mx = (500 + fx) / 2;
+                  const my = (300 + fy) / 2;
+                  const label =
+                    activeSelected.data.distanceKm !== undefined
+                      ? `${activeSelected.data.distanceKm} km`
+                      : 'Saved';
                   return (
                     <g>
                       <line
-                        x1={userPos.x}
-                        y1={userPos.y}
+                        x1="500"
+                        y1="300"
                         x2={fx}
                         y2={fy}
                         stroke="#1d4ed8"
@@ -408,48 +444,21 @@ export function SafetyMapPage({
                         strokeDasharray="8 6"
                         strokeLinecap="round"
                       />
-                      <rect
-                        x={mx - 34}
-                        y={my - 11}
-                        width="68"
-                        height="20"
-                        rx="4"
-                        fill="#1e3a8a"
-                      />
-                      <text
-                        x={mx}
-                        y={my + 3}
-                        textAnchor="middle"
-                        fill="#ffffff"
-                        fontSize="10"
-                        fontWeight="600"
-                      >
-                        ~{approxKm} km
+                      <rect x={mx - 32} y={my - 11} width="64" height="20" rx="4" fill="#1e3a8a" />
+                      <text x={mx} y={my + 3} textAnchor="middle" fill="#ffffff" fontSize="10" fontWeight="600">
+                        {label}
                       </text>
                     </g>
                   );
                 })()}
 
-                {/* User GPS Origin Pin */}
-                {userPos && (
-                  <g transform={`translate(${userPos.x}, ${userPos.y})`}>
+                {/* User Real GPS Origin Pin */}
+                {userLocation && (
+                  <g transform="translate(500, 300)">
                     <circle r="16" fill="#2563eb" opacity="0.2" />
                     <circle r="8" fill="#2563eb" stroke="#ffffff" strokeWidth="2.5" />
-                    <rect
-                      x="-32"
-                      y="14"
-                      width="64"
-                      height="16"
-                      rx="4"
-                      fill="#1d4ed8"
-                    />
-                    <text
-                      y="25.5"
-                      textAnchor="middle"
-                      fontSize="9.5"
-                      fontWeight="600"
-                      fill="#ffffff"
-                    >
+                    <rect x="-26" y="14" width="52" height="16" rx="4" fill="#1d4ed8" />
+                    <text y="25.5" textAnchor="middle" fontSize="9.5" fontWeight="600" fill="#ffffff">
                       You
                     </text>
                   </g>
@@ -459,7 +468,7 @@ export function SafetyMapPage({
                 {visibleFacilities.map((facility) => {
                   const style = getMarkerStyle(facility.type);
                   const isSelected =
-                    selected.kind === 'facility' && selected.data.id === facility.id;
+                    activeSelected?.kind === 'facility' && activeSelected.data.id === facility.id;
                   const labelText = facility.name.split(' ').slice(0, 2).join(' ');
                   return (
                     <g
@@ -477,9 +486,7 @@ export function SafetyMapPage({
                         }
                       }}
                     >
-                      {isSelected && (
-                        <circle r="22" fill={style.color} opacity="0.18" />
-                      )}
+                      {isSelected && <circle r="22" fill={style.color} opacity="0.18" />}
                       <circle
                         r="14"
                         fill={isSelected ? style.color : '#ffffff'}
@@ -502,33 +509,27 @@ export function SafetyMapPage({
                           : 'S'}
                       </text>
                       <rect
-                        x="-48"
+                        x="-50"
                         y="18"
-                        width="96"
+                        width="100"
                         height="18"
                         rx="4"
                         fill="#ffffff"
-                        fillOpacity="0.92"
+                        fillOpacity="0.94"
                         stroke="#cbd5e1"
                         strokeWidth="0.75"
                       />
-                      <text
-                        y="30"
-                        textAnchor="middle"
-                        fontSize="10"
-                        fontWeight="600"
-                        fill="#1e293b"
-                      >
+                      <text y="30" textAnchor="middle" fontSize="10" fontWeight="600" fill="#1e293b">
                         {labelText}
                       </text>
                     </g>
                   );
                 })}
 
-                {/* Incident Markers */}
+                {/* Real Incident Markers */}
                 {visibleReports.map((report) => {
                   const isSelected =
-                    selected.kind === 'incident' && selected.data.id === report.id;
+                    activeSelected?.kind === 'incident' && activeSelected.data.id === report.id;
                   return (
                     <g
                       key={report.id}
@@ -545,9 +546,7 @@ export function SafetyMapPage({
                         }
                       }}
                     >
-                      {isSelected && (
-                        <circle r="21" fill="#d97706" opacity="0.22" />
-                      )}
+                      {isSelected && <circle r="21" fill="#d97706" opacity="0.22" />}
                       <polygon
                         points="0,-14 14,10 -14,10"
                         fill={isSelected ? '#b45309' : '#fef3c7'}
@@ -566,6 +565,13 @@ export function SafetyMapPage({
                     </g>
                   );
                 })}
+
+                {/* Empty overlay hint */}
+                {!userLocation && visibleFacilities.length === 0 && visibleReports.length === 0 && (
+                  <text x="500" y="304" textAnchor="middle" fill="#64748b" fontSize="14" fontWeight="600">
+                    Search a city or click &ldquo;Use My GPS&rdquo; to load real nearby stations
+                  </text>
+                )}
               </svg>
             </div>
           </div>
@@ -576,55 +582,72 @@ export function SafetyMapPage({
             <span><strong>H</strong> Hospital</span>
             <span><strong>S</strong> Shelter</span>
             <span><strong>!</strong> Reported Incident</span>
+            <span className="ml-auto text-[11px] text-slate-500">Data © OpenStreetMap contributors</span>
           </div>
         </div>
 
         {/* Side Inspector Panel */}
         <aside className="flex flex-col gap-5 lg:col-span-4">
           <div className="rounded-xl border border-slate-200 bg-white p-6">
-            {selected.kind === 'facility' ? (
+            {activeSelected?.kind === 'facility' ? (
               <div>
-                <div className="flex items-center gap-2 text-xs font-semibold text-blue-700">
-                  {renderDetailIcon(selected.data.type)}
-                  <span className="capitalize">{selected.data.type} Facility</span>
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-blue-700">
+                  <span className="inline-flex items-center gap-2">
+                    {renderDetailIcon(activeSelected.data.type)}
+                    <span className="capitalize">{activeSelected.data.type} Facility</span>
+                  </span>
+                  {activeSelected.data.distanceKm !== undefined && (
+                    <span className="font-mono text-slate-700 tabular-nums">
+                      {activeSelected.data.distanceKm} km
+                    </span>
+                  )}
                 </div>
                 <h2 className="font-display mt-3 text-xl font-bold text-slate-900">
-                  {selected.data.name}
+                  {activeSelected.data.name}
                 </h2>
                 <p className="mt-1 text-xs text-slate-500">
-                  {selected.data.district} · {selected.data.hours}
+                  {activeSelected.data.district} · {activeSelected.data.hours}
                 </p>
 
                 <dl className="mt-5 divide-y divide-slate-100 border-y border-slate-100 text-sm">
                   <div className="py-3">
-                    <dt className="text-xs text-slate-500">Address</dt>
-                    <dd className="mt-0.5 font-medium text-slate-900">{selected.data.address}</dd>
+                    <dt className="text-xs text-slate-500">Address / Coordinates</dt>
+                    <dd className="mt-0.5 font-medium text-slate-900">
+                      {activeSelected.data.address}
+                    </dd>
                   </div>
                   <div className="py-3">
                     <dt className="text-xs text-slate-500">Direct Phone</dt>
                     <dd className="mt-0.5 font-mono font-semibold text-slate-900 tabular-nums">
-                      <a
-                        href={`tel:${selected.data.phone.replace(/[^+\d]/g, '')}`}
-                        className="inline-flex items-center gap-1.5 hover:text-blue-700"
-                      >
-                        <PhoneCall className="h-3.5 w-3.5" />
-                        {selected.data.phone}
-                      </a>
+                      {activeSelected.data.phone ? (
+                        <a
+                          href={`tel:${activeSelected.data.phone.replace(/[^+\d]/g, '')}`}
+                          className="inline-flex items-center gap-1.5 hover:text-blue-700"
+                        >
+                          <PhoneCall className="h-3.5 w-3.5" />
+                          {activeSelected.data.phone}
+                        </a>
+                      ) : (
+                        <span className="font-sans text-xs font-normal text-slate-500">
+                          Not listed in OpenStreetMap — use Emergency SOS numbers.
+                        </span>
+                      )}
                     </dd>
                   </div>
                   <div className="py-3">
-                    <dt className="text-xs text-slate-500">Services & Readiness</dt>
+                    <dt className="text-xs text-slate-500">Source & Notes</dt>
                     <dd className="mt-0.5 leading-relaxed text-slate-700">
-                      {selected.data.capacityNote}
+                      {activeSelected.data.capacityNote ||
+                        (activeSelected.data.source === 'db'
+                          ? 'Verified municipal record saved by administrator'
+                          : 'Live OpenStreetMap record')}
                     </dd>
                   </div>
                 </dl>
 
                 <div className="mt-5 flex flex-wrap gap-2.5">
                   <a
-                    href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(
-                      `${selected.data.name}, ${selected.data.address}`
-                    )}`}
+                    href={directionsHref(activeSelected.data)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800"
@@ -634,7 +657,9 @@ export function SafetyMapPage({
                   </a>
                   <button
                     type="button"
-                    onClick={() => copyAddress(`${selected.data.name}, ${selected.data.address}`)}
+                    onClick={() =>
+                      copyAddress(`${activeSelected.data.name}, ${activeSelected.data.address}`)
+                    }
                     className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
                   >
                     <Copy className="h-3.5 w-3.5" />
@@ -643,7 +668,10 @@ export function SafetyMapPage({
                   <button
                     type="button"
                     onClick={() =>
-                      onStartReportAt(selected.data.district, `Near ${selected.data.name}`)
+                      onStartReportAt(
+                        activeSelected.data.district,
+                        `Near ${activeSelected.data.name}`
+                      )
                     }
                     className="cursor-pointer whitespace-nowrap rounded-md bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
                   >
@@ -651,34 +679,36 @@ export function SafetyMapPage({
                   </button>
                 </div>
               </div>
-            ) : (
+            ) : activeSelected?.kind === 'incident' ? (
               <div>
                 <div className="flex items-center gap-2 text-xs font-semibold text-amber-800">
                   {renderDetailIcon('incident')}
-                  <span>Reported Incident · {selected.data.status}</span>
+                  <span>Reported Incident · {activeSelected.data.status}</span>
                 </div>
                 <h2 className="font-display mt-3 text-xl font-bold text-slate-900">
-                  {selected.data.category}
+                  {activeSelected.data.category}
                 </h2>
                 <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
-                  {selected.data.referenceCode} · {selected.data.createdAt}
+                  {activeSelected.data.referenceCode} · {activeSelected.data.createdAt}
                 </p>
 
                 <dl className="mt-5 divide-y divide-slate-100 border-y border-slate-100 text-sm">
                   <div className="py-3">
                     <dt className="text-xs text-slate-500">Location</dt>
                     <dd className="mt-0.5 font-medium text-slate-900">
-                      {selected.data.location} ({selected.data.district})
+                      {activeSelected.data.location} ({activeSelected.data.district})
                     </dd>
                   </div>
                   <div className="py-3">
                     <dt className="text-xs text-slate-500">Urgency</dt>
-                    <dd className="mt-0.5 font-medium text-slate-900">{selected.data.urgency}</dd>
+                    <dd className="mt-0.5 font-medium text-slate-900">
+                      {activeSelected.data.urgency}
+                    </dd>
                   </div>
                   <div className="py-3">
                     <dt className="text-xs text-slate-500">Details</dt>
                     <dd className="mt-0.5 leading-relaxed text-slate-700">
-                      {selected.data.description}
+                      {activeSelected.data.description}
                     </dd>
                   </div>
                 </dl>
@@ -686,7 +716,7 @@ export function SafetyMapPage({
                 <div className="mt-5 flex flex-wrap gap-3">
                   <button
                     type="button"
-                    onClick={() => copyAddress(selected.data.location)}
+                    onClick={() => copyAddress(activeSelected.data.location)}
                     className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
                   >
                     <Copy className="h-3.5 w-3.5" />
@@ -694,33 +724,45 @@ export function SafetyMapPage({
                   </button>
                 </div>
               </div>
+            ) : (
+              <div className="py-8 text-center">
+                <p className="text-sm font-semibold text-slate-900">No location selected yet</p>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
+                  Click <strong>Use My GPS</strong> or search your city above to fetch real nearby hospitals, police precincts, fire stations, and shelters.
+                </p>
+              </div>
             )}
           </div>
 
           {/* Quick Directory List */}
           <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <h3 className="text-xs font-semibold text-slate-900">Stations in View</h3>
+            <h3 className="text-xs font-semibold text-slate-900">
+              Stations in View ({visibleFacilities.length})
+            </h3>
             <ul className="mt-3 max-h-56 divide-y divide-slate-100 overflow-y-auto pr-1">
               {visibleFacilities.map((f) => {
-                const isSel = selected.kind === 'facility' && selected.data.id === f.id;
+                const isSel =
+                  activeSelected?.kind === 'facility' && activeSelected.data.id === f.id;
                 return (
                   <li key={f.id}>
                     <button
                       type="button"
                       onClick={() => setSelected({ kind: 'facility', data: f })}
-                      className={`flex w-full cursor-pointer items-center justify-between py-2.5 text-left text-xs transition-colors ${
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2 py-2.5 text-left text-xs transition-colors ${
                         isSel ? 'font-semibold text-blue-700' : 'text-slate-700 hover:text-slate-950'
                       }`}
                     >
-                      <span className="truncate pr-2">{f.name}</span>
-                      <span className="shrink-0 capitalize text-slate-400">{f.type}</span>
+                      <span className="truncate">{f.name}</span>
+                      <span className="shrink-0 capitalize text-slate-400 tabular-nums">
+                        {f.distanceKm !== undefined ? `${f.distanceKm} km` : f.type}
+                      </span>
                     </button>
                   </li>
                 );
               })}
               {visibleFacilities.length === 0 && (
                 <li className="py-3 text-xs text-slate-500">
-                  No facilities match the active filter.
+                  No stations loaded yet. Search a city or use GPS to find real nearby services.
                 </li>
               )}
             </ul>

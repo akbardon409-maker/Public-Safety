@@ -1,6 +1,8 @@
 import {
   ArrowRight,
+  CloudRain,
   Copy,
+  LocateFixed,
   MapPin,
   PhoneCall,
 } from 'lucide-react';
@@ -9,6 +11,7 @@ import { t } from '../lib/i18n';
 import type {
   IncidentReport,
   Lang,
+  LiveWeatherData,
   PageRoute,
   RegionEmergencyProfile,
   SafetyAlert,
@@ -19,6 +22,10 @@ interface OverviewPageProps {
   region: RegionEmergencyProfile;
   alerts: SafetyAlert[];
   reports: IncidentReport[];
+  facilitiesCount: number;
+  liveWeather: LiveWeatherData | null;
+  weatherLoading: boolean;
+  onDetectWeather: () => void;
   checkedCount: number;
   totalChecklistCount: number;
   lang?: Lang;
@@ -31,6 +38,10 @@ export function OverviewPage({
   region,
   alerts,
   reports,
+  facilitiesCount,
+  liveWeather,
+  weatherLoading,
+  onDetectWeather,
   checkedCount,
   totalChecklistCount,
   lang = 'en',
@@ -134,9 +145,73 @@ export function OverviewPage({
         </div>
       </section>
 
+      {/* Live Local Weather & Safety Status (Open-Meteo) */}
+      <section className="mt-8 rounded-xl border border-slate-200 bg-white px-5 py-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3">
+            <CloudRain className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
+            <div>
+              {liveWeather ? (
+                <>
+                  <p className="text-xs font-semibold text-slate-900">
+                    Live Conditions · {liveWeather.placeName}
+                    <span className="ml-2 font-normal text-slate-500">
+                      Updated {liveWeather.observedAt}
+                    </span>
+                  </p>
+                  <p className="mt-0.5 text-sm text-slate-700">
+                    <span className="font-semibold tabular-nums">{liveWeather.temperatureC}°C</span>
+                    {' · '}
+                    {liveWeather.condition}
+                    {' · Wind '}
+                    <span className="tabular-nums">{liveWeather.windKmh} km/h</span>
+                    {' · Rain '}
+                    <span className="tabular-nums">{liveWeather.precipitationMm} mm</span>
+                    {' — '}
+                    <span
+                      className={
+                        liveWeather.riskLevel === 'Critical'
+                          ? 'font-semibold text-red-700'
+                          : liveWeather.riskLevel === 'Advisory'
+                          ? 'font-semibold text-amber-800'
+                          : 'text-slate-600'
+                      }
+                    >
+                      {liveWeather.riskMessage}
+                    </span>
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-xs font-semibold text-slate-900">
+                    Live Local Weather & Nearby Emergency Services
+                  </p>
+                  <p className="mt-0.5 text-sm text-slate-600">
+                    Share your GPS location to load real weather conditions and nearby hospitals, police, and fire stations.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onDetectWeather}
+            disabled={weatherLoading}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 self-start whitespace-nowrap rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 sm:self-center"
+          >
+            <LocateFixed className="h-3.5 w-3.5 text-blue-700" />
+            {weatherLoading
+              ? 'Loading Live Data...'
+              : liveWeather
+              ? 'Refresh Live Data'
+              : 'Use My Location'}
+          </button>
+        </div>
+      </section>
+
       {/* Featured Critical Advisory */}
       {criticalAlert && (
-        <section className="mt-12 rounded-xl border border-red-200 bg-red-50/55 p-6 sm:p-7">
+        <section className="mt-8 rounded-xl border border-red-200 bg-red-50/55 p-6 sm:p-7">
           <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
             <div className="max-w-3xl">
               <div className="flex flex-wrap items-center gap-2 text-xs text-red-800">
@@ -212,7 +287,7 @@ export function OverviewPage({
               </div>
               <div className="mt-6 flex items-center justify-between border-t border-slate-100 pt-4">
                 <span className="text-xs text-slate-500 tabular-nums">
-                  9 civic facilities · {reports.length} active reports mapped
+                  {facilitiesCount} facilities loaded · {reports.length} live reports
                 </span>
                 <button
                   type="button"
@@ -309,37 +384,43 @@ export function OverviewPage({
             </button>
           </div>
           <div className="divide-y divide-slate-200">
-            {alerts.slice(0, 4).map((alert) => (
-              <button
-                key={alert.id}
-                type="button"
-                onClick={() => onNavigate('alerts')}
-                className="group block w-full cursor-pointer py-4 text-left transition-colors hover:bg-slate-50/80"
-              >
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                  <span
-                    className={
-                      alert.severity === 'Critical'
-                        ? 'font-semibold text-red-700'
-                        : alert.severity === 'Advisory'
-                        ? 'font-semibold text-amber-800'
-                        : 'font-semibold text-slate-700'
-                    }
-                  >
-                    {alert.severity}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{alert.category}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{alert.district}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{alert.issuedAt}</span>
-                </div>
-                <p className="mt-1.5 text-sm font-semibold text-slate-900 group-hover:text-blue-700">
-                  {alert.title}
-                </p>
-              </button>
-            ))}
+            {alerts.length === 0 ? (
+              <p className="py-6 text-sm text-slate-500">
+                No official advisories have been published yet. Admins can post live alerts from the Admin Panel.
+              </p>
+            ) : (
+              alerts.slice(0, 4).map((alert) => (
+                <button
+                  key={alert.id}
+                  type="button"
+                  onClick={() => onNavigate('alerts')}
+                  className="group block w-full cursor-pointer py-4 text-left transition-colors hover:bg-slate-50/80"
+                >
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <span
+                      className={
+                        alert.severity === 'Critical'
+                          ? 'font-semibold text-red-700'
+                          : alert.severity === 'Advisory'
+                          ? 'font-semibold text-amber-800'
+                          : 'font-semibold text-slate-700'
+                      }
+                    >
+                      {alert.severity}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{alert.category}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{alert.district}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">{alert.issuedAt}</span>
+                  </div>
+                  <p className="mt-1.5 text-sm font-semibold text-slate-900 group-hover:text-blue-700">
+                    {alert.title}
+                  </p>
+                </button>
+              ))
+            )}
           </div>
         </div>
 
@@ -357,30 +438,36 @@ export function OverviewPage({
             </button>
           </div>
           <div className="divide-y divide-slate-200">
-            {reports.slice(0, 4).map((report) => (
-              <div key={report.id} className="py-4">
-                <div className="flex items-center justify-between gap-4">
-                  <p className="text-sm font-semibold text-slate-900">{report.category}</p>
-                  <span className="shrink-0 font-mono text-xs text-slate-500 tabular-nums">
-                    {report.referenceCode}
-                  </span>
+            {reports.length === 0 ? (
+              <p className="py-6 text-sm text-slate-500">
+                No community incident reports submitted yet.
+              </p>
+            ) : (
+              reports.slice(0, 4).map((report) => (
+                <div key={report.id} className="py-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <p className="text-sm font-semibold text-slate-900">{report.category}</p>
+                    <span className="shrink-0 font-mono text-xs text-slate-500 tabular-nums">
+                      {report.referenceCode}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm text-slate-600">{report.location}</p>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <span>{report.status}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{report.district}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">{report.createdAt}</span>
+                    {report.isUserSubmitted && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-medium text-blue-700">Submitted by you</span>
+                      </>
+                    )}
+                  </div>
                 </div>
-                <p className="mt-1 text-sm text-slate-600">{report.location}</p>
-                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                  <span>{report.status}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{report.district}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{report.createdAt}</span>
-                  {report.isUserSubmitted && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-medium text-blue-700">Submitted by you</span>
-                    </>
-                  )}
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       </section>
