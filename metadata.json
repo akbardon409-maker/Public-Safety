@@ -1,0 +1,6 @@
+{
+  "name": "CivicShield",
+  "description": "Public safety portal with emergency alerts, interactive safety map, incident reporting, emergency numbers directory, preparedness checklists, and family safety plan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
