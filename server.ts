@@ -1687,11 +1687,44 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  app.get('/CivicShield-Team-Presentation.pptx', (_req, res) => {
+    const pptxPath = path.resolve(process.cwd(), 'public/CivicShield-Team-Presentation.pptx');
+    if (fs.existsSync(pptxPath)) {
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+      );
+      res.download(pptxPath, 'CivicShield-Team-Presentation.pptx');
+    } else {
+      res.status(404).send('Presentation file not found.');
+    }
+  });
+
   if (NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed?.code) {
+          next();
+          return;
+        }
+        const safeClient = transformed.code
+          .replace(/await wsTransport\.connect\(handlers\);/g, 'return;')
+          .replace(
+            /ws\.send\(JSON\.stringify\(data\)\);/g,
+            'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));'
+          );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(safeClient);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {
