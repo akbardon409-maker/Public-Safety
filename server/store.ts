@@ -4,7 +4,33 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export type UserRole = 'citizen' | 'admin';
+export type AdminDepartment = 'all' | 'police' | 'fire' | 'medical' | 'municipal';
 export type UserStatus = 'active' | 'suspended';
+
+export const DEPARTMENT_CATEGORIES: Record<AdminDepartment, string[]> = {
+  all: [
+    'Suspicious Activity',
+    'Road Hazard',
+    'Fire or Smoke',
+    'Medical Emergency',
+    'Streetlight or Infrastructure',
+    'Missing Person',
+    'Lost Property',
+  ],
+  police: ['Suspicious Activity', 'Missing Person', 'Lost Property'],
+  fire: ['Fire or Smoke'],
+  medical: ['Medical Emergency'],
+  municipal: ['Road Hazard', 'Streetlight or Infrastructure'],
+};
+
+export function canDepartmentHandleCategory(
+  department: AdminDepartment | undefined,
+  category: string
+): boolean {
+  const dept = department ?? 'all';
+  if (dept === 'all') return true;
+  return DEPARTMENT_CATEGORIES[dept].includes(category);
+}
 
 export interface StoredUser {
   id: string;
@@ -13,6 +39,7 @@ export interface StoredUser {
   phone: string;
   district: string;
   role: UserRole;
+  department: AdminDepartment;
   status: UserStatus;
   passwordHash: string;
   emailVerified: boolean;
@@ -64,8 +91,36 @@ export interface StoredReport {
   status: 'Submitted' | 'Under Review' | 'Dispatched' | 'Resolved';
   adminNote?: string | null;
   updatedAt?: string | null;
+  lat?: number | null;
+  lon?: number | null;
+  confirmationsCount: number;
   mapX: number;
   mapY: number;
+}
+
+export interface StoredCheckIn {
+  id: string;
+  shareCode: string;
+  userId?: string | null;
+  displayName: string;
+  status: 'safe' | 'need_help';
+  locationLabel: string;
+  lat?: number | null;
+  lon?: number | null;
+  message: string;
+  createdAt: string;
+}
+
+export interface StoredNotificationLog {
+  id: string;
+  channel: 'email' | 'sms';
+  recipient: string;
+  subject: string;
+  bodyPreview: string;
+  status: 'sent' | 'failed' | 'not_configured';
+  provider: string;
+  errorMessage?: string | null;
+  createdAt: string;
 }
 
 export interface StoredSubscription {
@@ -111,13 +166,36 @@ export interface StoredFacility {
   source: 'db';
 }
 
+export const KARACHI_DISTRICT_LATLON: Record<string, { lat: number; lon: number }> = {
+  Saddar: { lat: 24.8532, lon: 67.018 },
+  Clifton: { lat: 24.8138, lon: 67.0299 },
+  DHA: { lat: 24.8007, lon: 67.0644 },
+  PECHS: { lat: 24.8686, lon: 67.0604 },
+  Bahadurabad: { lat: 24.8819, lon: 67.0686 },
+  'Gulshan-e-Iqbal': { lat: 24.918, lon: 67.0971 },
+  'Gulistan-e-Jauhar': { lat: 24.9107, lon: 67.1319 },
+  'North Nazimabad': { lat: 24.9372, lon: 67.0423 },
+  Nazimabad: { lat: 24.9104, lon: 67.0309 },
+  Korangi: { lat: 24.8359, lon: 67.1292 },
+  Malir: { lat: 24.8934, lon: 67.2063 },
+  'SITE / Industrial': { lat: 24.9001, lon: 66.9888 },
+  Lyari: { lat: 24.8691, lon: 66.9939 },
+};
+
 export const DISTRICT_COORDS: Record<string, { x: number; y: number }> = {
-  'Central Civic': { x: 485, y: 295 },
-  'North Harbor': { x: 520, y: 120 },
-  Westbridge: { x: 220, y: 280 },
-  Eastgate: { x: 790, y: 270 },
-  Riverfront: { x: 460, y: 470 },
-  'University Quarter': { x: 275, y: 145 },
+  Saddar: { x: 485, y: 310 },
+  Clifton: { x: 500, y: 420 },
+  DHA: { x: 580, y: 440 },
+  PECHS: { x: 560, y: 295 },
+  Bahadurabad: { x: 585, y: 265 },
+  'Gulshan-e-Iqbal': { x: 640, y: 195 },
+  'Gulistan-e-Jauhar': { x: 720, y: 215 },
+  'North Nazimabad': { x: 510, y: 145 },
+  Nazimabad: { x: 495, y: 205 },
+  Korangi: { x: 730, y: 365 },
+  Malir: { x: 830, y: 255 },
+  'SITE / Industrial': { x: 375, y: 225 },
+  Lyari: { x: 420, y: 295 },
 };
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -280,11 +358,59 @@ export function getDb(): DatabaseSync {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS report_confirmations (
+      report_id TEXT NOT NULL,
+      voter_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (report_id, voter_key),
+      FOREIGN KEY (report_id) REFERENCES reports(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS safety_checkins (
+      id TEXT PRIMARY KEY,
+      share_code TEXT UNIQUE NOT NULL,
+      user_id TEXT,
+      display_name TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('safe','need_help')),
+      location_label TEXT NOT NULL,
+      lat REAL,
+      lon REAL,
+      message TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      sort_ts INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS notification_logs (
+      id TEXT PRIMARY KEY,
+      channel TEXT NOT NULL CHECK (channel IN ('email','sms')),
+      recipient TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body_preview TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('sent','failed','not_configured')),
+      provider TEXT NOT NULL DEFAULT 'none',
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      sort_ts INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
     CREATE INDEX IF NOT EXISTS idx_reports_district ON reports(district);
     CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity);
     CREATE INDEX IF NOT EXISTS idx_facilities_type ON facilities(type);
+    CREATE INDEX IF NOT EXISTS idx_checkins_sort ON safety_checkins(sort_ts);
   `);
+
+  // Safe additive migrations for existing SQLite databases
+  const ensureColumn = (table: string, col: string, defSql: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql};`);
+    }
+  };
+  ensureColumn('users', 'department', "TEXT NOT NULL DEFAULT 'all'");
+  ensureColumn('reports', 'lat', 'REAL');
+  ensureColumn('reports', 'lon', 'REAL');
+  ensureColumn('reports', 'confirmations_count', 'INTEGER NOT NULL DEFAULT 0');
 
   migrateOrSeed(db);
   dbInstance = db;
@@ -356,13 +482,20 @@ function migrateOrSeed(db: DatabaseSync) {
 
 // --- Row Mappers ---
 export function mapUserRow(row: Record<string, unknown>): StoredUser {
+  const rawDept = String(row.department ?? 'all');
+  const department: AdminDepartment = (['all', 'police', 'fire', 'medical', 'municipal'].includes(
+    rawDept
+  )
+    ? rawDept
+    : 'all') as AdminDepartment;
   return {
     id: String(row.id),
     name: String(row.name),
     email: String(row.email),
     phone: String(row.phone ?? ''),
-    district: String(row.district ?? 'Central Civic'),
+    district: String(row.district ?? 'Saddar'),
     role: row.role as UserRole,
+    department,
     status: row.status as UserStatus,
     passwordHash: String(row.password_hash),
     emailVerified: Boolean(row.email_verified),
@@ -417,8 +550,40 @@ export function mapReportRow(row: Record<string, unknown>): StoredReport {
     status: row.status as StoredReport['status'],
     adminNote: row.admin_note ? String(row.admin_note) : null,
     updatedAt: row.updated_at ? String(row.updated_at) : null,
+    lat: row.lat !== null && row.lat !== undefined ? Number(row.lat) : null,
+    lon: row.lon !== null && row.lon !== undefined ? Number(row.lon) : null,
+    confirmationsCount: Number(row.confirmations_count ?? 0),
     mapX: Number(row.map_x),
     mapY: Number(row.map_y),
+  };
+}
+
+export function mapCheckInRow(row: Record<string, unknown>): StoredCheckIn {
+  return {
+    id: String(row.id),
+    shareCode: String(row.share_code),
+    userId: row.user_id ? String(row.user_id) : null,
+    displayName: String(row.display_name),
+    status: row.status as StoredCheckIn['status'],
+    locationLabel: String(row.location_label),
+    lat: row.lat !== null && row.lat !== undefined ? Number(row.lat) : null,
+    lon: row.lon !== null && row.lon !== undefined ? Number(row.lon) : null,
+    message: String(row.message ?? ''),
+    createdAt: String(row.created_at),
+  };
+}
+
+export function mapNotificationLogRow(row: Record<string, unknown>): StoredNotificationLog {
+  return {
+    id: String(row.id),
+    channel: row.channel as StoredNotificationLog['channel'],
+    recipient: String(row.recipient),
+    subject: String(row.subject),
+    bodyPreview: String(row.body_preview),
+    status: row.status as StoredNotificationLog['status'],
+    provider: String(row.provider ?? 'none'),
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    createdAt: String(row.created_at),
   };
 }
 
@@ -430,6 +595,7 @@ export function toPublicUser(user: StoredUser) {
     phone: user.phone,
     district: user.district,
     role: user.role,
+    department: user.department,
     status: user.status,
     emailVerified: user.emailVerified,
     totpEnabled: user.totpEnabled,
@@ -454,6 +620,9 @@ export function toPublicReport(report: StoredReport) {
     status: report.status,
     adminNote: report.adminNote ?? undefined,
     updatedAt: report.updatedAt ?? undefined,
+    lat: report.lat ?? undefined,
+    lon: report.lon ?? undefined,
+    confirmationsCount: report.confirmationsCount ?? 0,
     mapX: report.mapX,
     mapY: report.mapY,
     hasPhoto: Boolean(report.photoFilename),

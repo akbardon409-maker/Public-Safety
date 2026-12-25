@@ -9,10 +9,11 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { DISTRICTS } from '../data/safetyData';
+import { DEPARTMENT_LABELS, DISTRICTS } from '../data/safetyData';
 import { ApiError, api } from '../lib/api';
 import { downloadCsv } from '../lib/csv';
 import type {
+  AdminDepartment,
   AdminOverviewData,
   AdminSosLogEntry,
   AlertCategory,
@@ -21,13 +22,25 @@ import type {
   AuthUser,
   FacilityType,
   IncidentReport,
+  NotificationConfigStatus,
+  NotificationLogEntry,
   ReportStatus,
   SafetyAlert,
   SafetyFacility,
   StoredSubscriptionRecord,
+  UserRole,
 } from '../types/safety';
 
-type AdminTab = 'overview' | 'reports' | 'alerts' | 'facilities' | 'users' | 'sos' | 'audit' | 'security';
+type AdminTab =
+  | 'overview'
+  | 'reports'
+  | 'alerts'
+  | 'facilities'
+  | 'users'
+  | 'delivery'
+  | 'sos'
+  | 'audit'
+  | 'security';
 
 interface AdminPanelProps {
   token: string;
@@ -69,6 +82,13 @@ export function AdminPanel({
   const [sosLogs, setSosLogs] = useState<AdminSosLogEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [facilities, setFacilities] = useState<SafetyFacility[]>([]);
+  const [notifConfig, setNotifConfig] = useState<NotificationConfigStatus | null>(null);
+  const [notifLogs, setNotifLogs] = useState<NotificationLogEntry[]>([]);
+  const [testChannel, setTestChannel] = useState<'email' | 'sms'>('email');
+  const [testRecipient, setTestRecipient] = useState('');
+  const [testSending, setTestSending] = useState(false);
+
+  const isSuperAdmin = (user.department ?? 'all') === 'all';
 
   const [reportFilter, setReportFilter] = useState<'All' | ReportStatus>('All');
   const [reportSearch, setReportSearch] = useState('');
@@ -81,18 +101,18 @@ export function AdminPanel({
   const [alertTitle, setAlertTitle] = useState('');
   const [alertCategory, setAlertCategory] = useState<AlertCategory>('Weather');
   const [alertSeverity, setAlertSeverity] = useState<AlertSeverity>('Advisory');
-  const [alertDistrict, setAlertDistrict] = useState('Central Civic');
+  const [alertDistrict, setAlertDistrict] = useState('Saddar');
   const [alertExpires, setAlertExpires] = useState('Tomorrow, 18:00');
   const [alertSummary, setAlertSummary] = useState('');
   const [alertDetails, setAlertDetails] = useState('');
   const [alertGuidance, setAlertGuidance] = useState('');
-  const [alertAuthority, setAlertAuthority] = useState('CivicShield Operations Desk');
+  const [alertAuthority, setAlertAuthority] = useState('CivicShield Karachi Operations Desk');
   const [alertError, setAlertError] = useState('');
 
   // Create real facility form
   const [facName, setFacName] = useState('');
   const [facType, setFacType] = useState<FacilityType>('hospital');
-  const [facDistrict, setFacDistrict] = useState('Central Civic');
+  const [facDistrict, setFacDistrict] = useState('Saddar');
   const [facAddress, setFacAddress] = useState('');
   const [facPhone, setFacPhone] = useState('');
   const [facHours, setFacHours] = useState('Open 24 hours');
@@ -109,7 +129,7 @@ export function AdminPanel({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, reps, usrs, subs, sos, aud, facs] = await Promise.all([
+      const [ov, reps, usrs, subs, sos, aud, facs, notifs] = await Promise.all([
         api.adminOverview(token),
         api.adminReports(token),
         api.adminUsers(token),
@@ -117,6 +137,7 @@ export function AdminPanel({
         api.adminSosLogs(token),
         api.adminAuditLogs(token),
         api.getFacilities(),
+        api.adminNotifications(token),
       ]);
       setOverview(ov);
       setReports(reps.reports);
@@ -125,6 +146,8 @@ export function AdminPanel({
       setSosLogs(sos.sosLogs);
       setAuditLogs(aud.auditLogs);
       setFacilities(facs.facilities);
+      setNotifConfig(notifs.config);
+      setNotifLogs(notifs.logs);
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         onNotify('Admin session expired. Please sign in again.', 'urgent');
@@ -222,6 +245,52 @@ export function AdminPanel({
       onNotify(`${target.email} is now ${nextStatus}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Status update failed.', 'urgent');
+    }
+  };
+
+  const handleAssignUserRole = async (
+    target: AuthUser,
+    nextRole: UserRole,
+    nextDept: AdminDepartment
+  ) => {
+    try {
+      await api.adminSetUserRole(target.id, nextRole, nextDept, token);
+      await loadAll();
+      onNotify(
+        `${target.email} assigned to ${nextRole === 'admin' ? DEPARTMENT_LABELS[nextDept] : 'Citizen'}.`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Role update failed.', 'urgent');
+    }
+  };
+
+  const handleSendTestDelivery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!testRecipient.trim()) {
+      onNotify('Enter a recipient email or phone number.', 'urgent');
+      return;
+    }
+    setTestSending(true);
+    try {
+      const res = await api.adminSendTestNotification(
+        { channel: testChannel, recipient: testRecipient.trim() },
+        token
+      );
+      await loadAll();
+      if (res.result.status === 'sent') {
+        onNotify(`Test ${testChannel.toUpperCase()} sent via ${res.result.provider}!`, 'success');
+      } else {
+        onNotify(
+          res.result.errorMessage || `Status: ${res.result.status}`,
+          'neutral'
+        );
+      }
+      setTestRecipient('');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Test send failed.', 'urgent');
+    } finally {
+      setTestSending(false);
     }
   };
 
@@ -369,7 +438,8 @@ export function AdminPanel({
     { id: 'reports', label: `Reports (${reports.length})` },
     { id: 'alerts', label: `Alerts (${alerts.length})` },
     { id: 'facilities', label: `Facilities (${facilities.length})` },
-    { id: 'users', label: `Citizens (${users.filter((u) => u.role === 'citizen').length})` },
+    { id: 'users', label: `Users & Roles (${users.length})` },
+    { id: 'delivery', label: `Email/SMS (${notifLogs.length})` },
     { id: 'sos', label: 'SOS & Subs' },
     { id: 'audit', label: 'Audit Log' },
     { id: 'security', label: 'Security (2FA)' },
@@ -390,7 +460,10 @@ export function AdminPanel({
       <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end">
         <div>
           <p className="text-xs font-semibold text-blue-700">
-            Admin Console · {user.email}
+            Admin Console · {user.email} ·{' '}
+            <span className="text-slate-700">
+              {DEPARTMENT_LABELS[user.department ?? 'all']}
+            </span>
           </p>
           <h1 className="font-display mt-1.5 text-3xl font-bold tracking-tight text-slate-900">
             Operations & Dispatch Panel
@@ -667,6 +740,10 @@ export function AdminPanel({
                         <span aria-hidden="true">·</span>
                         <span>{r.district}</span>
                         <span aria-hidden="true">·</span>
+                        <span className="font-semibold text-emerald-700 tabular-nums">
+                          {r.confirmationsCount ?? 0} confirmed
+                        </span>
+                        <span aria-hidden="true">·</span>
                         <span className="tabular-nums">{r.createdAt}</span>
                       </div>
                       <h3 className="font-display mt-1.5 text-lg font-bold text-slate-900">
@@ -918,10 +995,15 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Users Tab */}
+      {/* Users & Multi-Agency RBAC Tab */}
       {tab === 'users' && (
         <div className="mt-8 space-y-4">
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-slate-600">
+              {isSuperAdmin
+                ? 'Super Admin can assign Police, Fire, Medical, or Municipal desk roles.'
+                : `Viewing accounts as ${DEPARTMENT_LABELS[user.department ?? 'all']} (read-only).`}
+            </p>
             <button
               type="button"
               onClick={exportUsersCsv}
@@ -932,51 +1014,202 @@ export function AdminPanel({
             </button>
           </div>
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            <table className="w-full min-w-[640px] border-collapse text-left text-sm">
+            <table className="w-full min-w-[760px] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                   <th className="px-5 py-3.5">Account</th>
-                  <th className="px-5 py-3.5">Role</th>
+                  <th className="px-5 py-3.5">Role &amp; Department</th>
                   <th className="px-5 py-3.5">District</th>
                   <th className="px-5 py-3.5">Status</th>
                   <th className="px-5 py-3.5 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {users.map((u) => (
-                  <tr key={u.id}>
-                    <td className="px-5 py-4">
-                      <p className="font-semibold text-slate-900">{u.name}</p>
-                      <p className="text-xs text-slate-500">
-                        {u.email} · {u.emailVerified ? 'Verified' : 'Unverified'}
-                      </p>
-                    </td>
-                    <td className="px-5 py-4 text-xs capitalize text-slate-700">{u.role}</td>
-                    <td className="px-5 py-4 text-xs text-slate-600">{u.district}</td>
-                    <td className="px-5 py-4 text-xs font-semibold capitalize">
-                      <span className={u.status === 'active' ? 'text-emerald-700' : 'text-red-700'}>
-                        {u.status}
-                      </span>
-                    </td>
-                    <td className="px-5 py-4 text-right">
-                      {u.role === 'citizen' ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleUserStatus(u)}
-                          className="cursor-pointer text-xs font-semibold text-blue-700 hover:underline"
-                        >
-                          {u.status === 'active' ? 'Suspend' : 'Reactivate'}
-                        </button>
-                      ) : (
-                        <span className="text-xs text-slate-400">Protected</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                {users.map((u) => {
+                  const deptValue = u.role === 'admin' ? `admin:${u.department ?? 'all'}` : 'citizen';
+                  return (
+                    <tr key={u.id}>
+                      <td className="px-5 py-4">
+                        <p className="font-semibold text-slate-900">{u.name}</p>
+                        <p className="text-xs text-slate-500">
+                          {u.email} · {u.emailVerified ? 'Verified' : 'Unverified'}
+                        </p>
+                      </td>
+                      <td className="px-5 py-4 text-xs text-slate-700">
+                        {isSuperAdmin && u.id !== user.id ? (
+                          <select
+                            aria-label={`Assign role for ${u.email}`}
+                            value={deptValue}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === 'citizen') {
+                                void handleAssignUserRole(u, 'citizen', 'all');
+                              } else {
+                                const dept = val.replace('admin:', '') as AdminDepartment;
+                                void handleAssignUserRole(u, 'admin', dept);
+                              }
+                            }}
+                            className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900"
+                          >
+                            <option value="citizen">Citizen</option>
+                            <option value="admin:police">Police Desk Admin</option>
+                            <option value="admin:fire">Fire &amp; Rescue Admin</option>
+                            <option value="admin:medical">Medical Desk Admin</option>
+                            <option value="admin:municipal">Municipal Admin</option>
+                            <option value="admin:all">Super Admin (All)</option>
+                          </select>
+                        ) : (
+                          <span className="font-medium capitalize">
+                            {u.role === 'admin'
+                              ? DEPARTMENT_LABELS[u.department ?? 'all']
+                              : 'Citizen'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-5 py-4 text-xs text-slate-600">{u.district}</td>
+                      <td className="px-5 py-4 text-xs font-semibold capitalize">
+                        <span className={u.status === 'active' ? 'text-emerald-700' : 'text-red-700'}>
+                          {u.status}
+                        </span>
+                      </td>
+                      <td className="px-5 py-4 text-right">
+                        {isSuperAdmin && (u.role !== 'admin' || (u.department ?? 'all') !== 'all') ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleUserStatus(u)}
+                            className="cursor-pointer text-xs font-semibold text-blue-700 hover:underline"
+                          >
+                            {u.status === 'active' ? 'Suspend' : 'Reactivate'}
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-400">Protected</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
                 {users.length === 0 && (
                   <tr>
                     <td colSpan={5} className="px-5 py-10 text-center text-sm text-slate-500">
                       No registered accounts yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Email / SMS Delivery Tab */}
+      {tab === 'delivery' && (
+        <div className="mt-8 space-y-6">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="rounded-xl border border-slate-200 bg-white p-5">
+              <p className="text-xs font-semibold text-slate-500">Email Delivery (SMTP / Resend)</p>
+              <p className="mt-1.5 text-lg font-bold text-slate-900">
+                {notifConfig?.emailConfigured
+                  ? `Ready (${notifConfig.emailProvider.toUpperCase()})`
+                  : 'Not Configured'}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                {notifConfig?.emailConfigured
+                  ? 'Alerts & password resets dispatch live emails.'
+                  : 'Set SMTP_HOST / SMTP_USER / SMTP_PASS or RESEND_API_KEY in server environment.'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-5">
+              <p className="text-xs font-semibold text-slate-500">SMS Delivery (Twilio)</p>
+              <p className="mt-1.5 text-lg font-bold text-slate-900">
+                {notifConfig?.smsConfigured ? 'Ready (TWILIO)' : 'Not Configured'}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                {notifConfig?.smsConfigured
+                  ? 'Critical alerts dispatch live SMS to matching subscribers.'
+                  : 'Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN & TWILIO_FROM_NUMBER on server.'}
+              </p>
+            </div>
+          </div>
+
+          {isSuperAdmin && (
+            <form
+              onSubmit={(e) => void handleSendTestDelivery(e)}
+              className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:flex-row sm:items-end"
+            >
+              <div>
+                <label className="text-xs font-semibold text-slate-700">Channel</label>
+                <select
+                  value={testChannel}
+                  onChange={(e) => setTestChannel(e.target.value as 'email' | 'sms')}
+                  className="mt-1 block rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                >
+                  <option value="email">Email</option>
+                  <option value="sms">SMS</option>
+                </select>
+              </div>
+              <div className="flex-1">
+                <label className="text-xs font-semibold text-slate-700">
+                  {testChannel === 'email' ? 'Recipient Email' : 'Recipient Phone (+92...)'}
+                </label>
+                <input
+                  type="text"
+                  value={testRecipient}
+                  onChange={(e) => setTestRecipient(e.target.value)}
+                  placeholder={testChannel === 'email' ? 'ops@example.com' : '+923001234567'}
+                  className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={testSending}
+                className="cursor-pointer whitespace-nowrap rounded-md bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                {testSending ? 'Sending...' : 'Send Test'}
+              </button>
+            </form>
+          )}
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+            <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 font-semibold text-slate-600">
+                  <th className="px-4 py-3">Time</th>
+                  <th className="px-4 py-3">Channel</th>
+                  <th className="px-4 py-3">Recipient</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {notifLogs.map((log) => (
+                  <tr key={log.id}>
+                    <td className="px-4 py-3 text-slate-500 tabular-nums">{log.createdAt}</td>
+                    <td className="px-4 py-3 font-semibold uppercase text-slate-800">
+                      {log.channel}
+                    </td>
+                    <td className="px-4 py-3 text-slate-800">{log.recipient}</td>
+                    <td className="px-4 py-3">
+                      <span
+                        className={`font-semibold ${
+                          log.status === 'sent'
+                            ? 'text-emerald-700'
+                            : log.status === 'failed'
+                            ? 'text-red-700'
+                            : 'text-amber-700'
+                        }`}
+                      >
+                        {log.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-slate-600">
+                      {log.errorMessage || log.subject}
+                    </td>
+                  </tr>
+                ))}
+                {notifLogs.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                      No delivery logs yet. Publish an alert or send a test above.
                     </td>
                   </tr>
                 )}

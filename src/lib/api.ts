@@ -1,4 +1,5 @@
 import type {
+  AdminDepartment,
   AdminOverviewData,
   AdminSosLogEntry,
   AlertCategory,
@@ -12,11 +13,15 @@ import type {
   IncidentReport,
   IncidentUrgency,
   LiveWeatherData,
+  NotificationConfigStatus,
+  NotificationLogEntry,
   RegionCode,
   ReportStatus,
   SafetyAlert,
+  SafetyCheckIn,
   SafetyFacility,
   StoredSubscriptionRecord,
+  UserRole,
   UserStatus,
 } from '../types/safety';
 
@@ -185,10 +190,43 @@ export const api = {
       reporterPhone?: string;
       reporterEmail?: string;
       photoDataUrl?: string;
+      lat?: number;
+      lon?: number;
     },
     token?: string | null
   ) =>
     request<{ report: IncidentReport }>('/api/reports', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      token,
+    }),
+
+  toggleReportConfirm: (id: string, token?: string | null) =>
+    request<{ id: string; confirmationsCount: number; userConfirmed: boolean }>(
+      `/api/reports/${encodeURIComponent(id)}/confirm`,
+      { method: 'POST', token }
+    ),
+
+  getSafetyCheckIns: () =>
+    request<{ checkIns: SafetyCheckIn[] }>('/api/safety-checkins'),
+
+  getSafetyCheckInByCode: (shareCode: string) =>
+    request<{ checkIn: SafetyCheckIn }>(
+      `/api/safety-checkins/${encodeURIComponent(shareCode)}`
+    ),
+
+  createSafetyCheckIn: (
+    body: {
+      displayName: string;
+      status: 'safe' | 'need_help';
+      locationLabel: string;
+      lat?: number;
+      lon?: number;
+      message?: string;
+    },
+    token?: string | null
+  ) =>
+    request<{ checkIn: SafetyCheckIn }>('/api/safety-checkins', {
       method: 'POST',
       body: JSON.stringify(body),
       token,
@@ -263,6 +301,33 @@ export const api = {
       body: JSON.stringify({ status }),
       token,
     }),
+
+  adminSetUserRole: (
+    id: string,
+    role: UserRole,
+    department: AdminDepartment,
+    token: string
+  ) =>
+    request<{ user: AuthUser }>(`/api/admin/users/${encodeURIComponent(id)}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role, department }),
+      token,
+    }),
+
+  adminNotifications: (token: string) =>
+    request<{ config: NotificationConfigStatus; logs: NotificationLogEntry[] }>(
+      '/api/admin/notifications',
+      { token }
+    ),
+
+  adminSendTestNotification: (
+    body: { channel: 'email' | 'sms'; recipient: string; message?: string },
+    token: string
+  ) =>
+    request<{ result: { status: string; provider: string; errorMessage?: string } }>(
+      '/api/admin/notifications/test',
+      { method: 'POST', body: JSON.stringify(body), token }
+    ),
 
   adminSubscriptions: (token: string) =>
     request<{ subscriptions: StoredSubscriptionRecord[] }>('/api/admin/subscriptions', {

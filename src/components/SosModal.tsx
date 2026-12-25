@@ -16,6 +16,7 @@ interface SosModalProps {
   contacts: EmergencyContact[];
   sosLog: SosLogEntry[];
   onLogSos: (entry: SosLogEntry) => void;
+  onOpenCheckIn?: () => void;
   onNotify: (text: string, tone?: 'neutral' | 'success' | 'urgent') => void;
 }
 
@@ -27,6 +28,7 @@ export function SosModal({
   contacts,
   sosLog,
   onLogSos,
+  onOpenCheckIn,
   onNotify,
 }: SosModalProps) {
   const [holdProgress, setHoldProgress] = useState(0);
@@ -356,14 +358,28 @@ export function SosModal({
               <span className="text-xs text-slate-500">
                 Ready to paste into SMS or messaging apps
               </span>
-              <button
-                type="button"
-                onClick={copyShareMessage}
-                className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-md bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                Copy Emergency Text
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenCheckIn && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenCheckIn();
+                    }}
+                    className="cursor-pointer whitespace-nowrap rounded-md border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100"
+                  >
+                    I&apos;m Safe / Family Share Link
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={copyShareMessage}
+                  className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-md bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy Emergency Text
+                </button>
+              </div>
             </div>
           </div>
 

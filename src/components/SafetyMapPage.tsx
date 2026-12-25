@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import {
   AlertTriangle,
   Building2,
@@ -7,60 +9,115 @@ import {
   Flame,
   Hospital,
   LocateFixed,
-  Minus,
   PhoneCall,
-  Plus,
-  RotateCcw,
   Search,
   Shield,
+  ThumbsUp,
 } from 'lucide-react';
-import { DISTRICTS } from '../data/safetyData';
+import {
+  DISTRICTS,
+  KARACHI_CENTER,
+  KARACHI_DISTRICT_LATLON,
+} from '../data/safetyData';
 import { api } from '../lib/api';
 import type {
   FacilityType,
   GeocodedPlace,
   IncidentReport,
+  SafetyAlert,
   SafetyFacility,
 } from '../types/safety';
 
 interface SafetyMapPageProps {
   facilities: SafetyFacility[];
   reports: IncidentReport[];
+  alerts: SafetyAlert[];
   userLocation: { lat: number; lon: number; label: string } | null;
   loadingLive: boolean;
   onSelectCoordinates: (lat: number, lon: number, labelHint?: string) => Promise<void>;
   onDetectGps: () => void;
+  onToggleConfirmReport: (reportId: string) => Promise<void>;
   onStartReportAt: (district: string, location: string) => void;
   onNotify: (text: string, tone?: 'neutral' | 'success' | 'urgent') => void;
 }
 
-type LayerKey = FacilityType | 'incident';
+type LayerKey = FacilityType | 'hotspots' | 'alerts';
 
 const LAYER_META: {
   key: LayerKey;
   label: string;
   color: string;
-  fill: string;
 }[] = [
-  { key: 'police', label: 'Police', color: '#1d4ed8', fill: '#eff6ff' },
-  { key: 'fire', label: 'Fire Stations', color: '#b91c1c', fill: '#fef2f2' },
-  { key: 'hospital', label: 'Hospitals', color: '#15803d', fill: '#f0fdf4' },
-  { key: 'shelter', label: 'Shelters', color: '#6d28d9', fill: '#f5f3ff' },
-  { key: 'incident', label: 'Reported Incidents', color: '#b45309', fill: '#fffbeb' },
+  { key: 'police', label: 'Police', color: '#1d4ed8' },
+  { key: 'fire', label: 'Fire Stations', color: '#b91c1c' },
+  { key: 'hospital', label: 'Hospitals', color: '#15803d' },
+  { key: 'shelter', label: 'Shelters', color: '#6d28d9' },
+  { key: 'hotspots', label: 'Incident Hotspots', color: '#b45309' },
+  { key: 'alerts', label: 'Alert Zones', color: '#dc2626' },
+];
+
+const KARACHI_QUICK_AREAS = [
+  'Saddar',
+  'Clifton',
+  'DHA',
+  'PECHS',
+  'Bahadurabad',
+  'Gulshan-e-Iqbal',
+  'Gulistan-e-Jauhar',
+  'North Nazimabad',
+  'Korangi',
+  'Malir',
 ];
 
 type SelectedMarker =
   | { kind: 'facility'; data: SafetyFacility }
   | { kind: 'incident'; data: IncidentReport }
+  | { kind: 'alert'; data: SafetyAlert }
   | null;
+
+function createPinIcon(letter: string, color: string, selected: boolean) {
+  const size = selected ? 34 : 28;
+  const bg = selected ? color : '#ffffff';
+  const fg = selected ? '#ffffff' : color;
+  const ring = selected ? `0 0 0 5px ${color}33` : '0 2px 6px rgba(15,23,42,0.22)';
+  return L.divIcon({
+    className: '',
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+    html: `<div style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};color:${fg};border:2.5px solid ${color};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:${selected ? 13 : 11}px;box-shadow:${ring};font-family:system-ui,sans-serif;">${letter}</div>`,
+  });
+}
+
+function safeTooltipNode(text: string): HTMLSpanElement {
+  const el = document.createElement('span');
+  el.textContent = text;
+  return el;
+}
+
+function getFacilityLatLon(f: SafetyFacility): { lat: number; lon: number } | null {
+  if (typeof f.lat === 'number' && typeof f.lon === 'number') {
+    return { lat: f.lat, lon: f.lon };
+  }
+  const distCenter = KARACHI_DISTRICT_LATLON[f.district];
+  return distCenter ?? null;
+}
+
+function getReportLatLon(r: IncidentReport): { lat: number; lon: number } {
+  if (typeof r.lat === 'number' && typeof r.lon === 'number') {
+    return { lat: r.lat, lon: r.lon };
+  }
+  return KARACHI_DISTRICT_LATLON[r.district] ?? { lat: KARACHI_CENTER.lat, lon: KARACHI_CENTER.lon };
+}
 
 export function SafetyMapPage({
   facilities,
   reports,
+  alerts,
   userLocation,
   loadingLive,
   onSelectCoordinates,
   onDetectGps,
+  onToggleConfirmReport,
   onStartReportAt,
   onNotify,
 }: SafetyMapPageProps) {
@@ -69,16 +126,24 @@ export function SafetyMapPage({
     'fire',
     'hospital',
     'shelter',
-    'incident',
+    'hotspots',
+    'alerts',
   ]);
   const [districtFilter, setDistrictFilter] = useState('All Districts');
-  const [zoom, setZoom] = useState(1);
   const [selected, setSelected] = useState<SelectedMarker>(null);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
   // Real city/area search via Nominatim proxy
   const [cityQuery, setCityQuery] = useState('');
   const [searchingCity, setSearchingCity] = useState(false);
   const [cityResults, setCityResults] = useState<GeocodedPlace[]>([]);
+
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const overlayLayerRef = useRef<L.LayerGroup | null>(null);
+
+  const centerLat = userLocation?.lat ?? KARACHI_CENTER.lat;
+  const centerLon = userLocation?.lon ?? KARACHI_CENTER.lon;
 
   const toggleLayer = (key: LayerKey) => {
     setActiveLayers((prev) =>
@@ -90,7 +155,7 @@ export function SafetyMapPage({
     e.preventDefault();
     const q = cityQuery.trim();
     if (q.length < 2) {
-      onNotify('Type a city or area name to search real nearby emergency stations.');
+      onNotify('Type a Karachi area or city name to search real nearby emergency stations.');
       return;
     }
     setSearchingCity(true);
@@ -99,7 +164,7 @@ export function SafetyMapPage({
       const res = await api.searchLocations(q);
       setCityResults(res.places);
       if (res.places.length === 0) {
-        onNotify('No matching places found. Try a broader city name.');
+        onNotify('No matching places found. Try another area or street name.');
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Location search failed.', 'urgent');
@@ -110,9 +175,20 @@ export function SafetyMapPage({
 
   const chooseCity = async (place: GeocodedPlace) => {
     setCityResults([]);
-    setCityQuery(place.name.split(',').slice(0, 2).join(','));
+    const shortLabel = place.name.split(',').slice(0, 2).join(',');
+    setCityQuery(shortLabel);
     setSelected(null);
-    await onSelectCoordinates(place.lat, place.lon, place.name.split(',').slice(0, 2).join(','));
+    await onSelectCoordinates(place.lat, place.lon, shortLabel);
+  };
+
+  const jumpToKarachiArea = async (area: string) => {
+    const coords = KARACHI_DISTRICT_LATLON[area];
+    if (!coords) return;
+    setDistrictFilter(area);
+    setCityQuery(`${area}, Karachi`);
+    setSelected(null);
+    mapRef.current?.flyTo([coords.lat, coords.lon], 14, { duration: 0.7 });
+    await onSelectCoordinates(coords.lat, coords.lon, `${area}, Karachi`);
   };
 
   const visibleFacilities = useMemo(
@@ -134,20 +210,211 @@ export function SafetyMapPage({
   const visibleReports = useMemo(
     () =>
       reports.filter((r) => {
-        if (!activeLayers.includes('incident')) return false;
+        if (!activeLayers.includes('hotspots')) return false;
         if (districtFilter !== 'All Districts' && r.district !== districtFilter) return false;
         return true;
       }),
     [reports, activeLayers, districtFilter]
   );
 
-  const activeSelected: SelectedMarker =
-    selected ??
-    (visibleFacilities[0]
-      ? { kind: 'facility', data: visibleFacilities[0] }
-      : visibleReports[0]
-      ? { kind: 'incident', data: visibleReports[0] }
-      : null);
+  const visibleAlerts = useMemo(
+    () =>
+      alerts.filter((a) => {
+        if (!activeLayers.includes('alerts')) return false;
+        if (
+          districtFilter !== 'All Districts' &&
+          a.district !== 'All Districts' &&
+          a.district !== districtFilter
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [alerts, activeLayers, districtFilter]
+  );
+
+  // Sync activeSelected if an incident's confirmation count updates
+  const activeSelected: SelectedMarker = useMemo(() => {
+    if (selected?.kind === 'incident') {
+      const fresh = reports.find((r) => r.id === selected.data.id);
+      return fresh ? { kind: 'incident', data: fresh } : selected;
+    }
+    if (selected) return selected;
+    if (visibleFacilities[0]) return { kind: 'facility', data: visibleFacilities[0] };
+    if (visibleReports[0]) return { kind: 'incident', data: visibleReports[0] };
+    if (visibleAlerts[0]) return { kind: 'alert', data: visibleAlerts[0] };
+    return null;
+  }, [selected, reports, visibleFacilities, visibleReports, visibleAlerts]);
+
+  // Initialize Leaflet map once
+  useEffect(() => {
+    if (!mapContainerRef.current || mapRef.current) return;
+    const map = L.map(mapContainerRef.current, {
+      center: [centerLat, centerLon],
+      zoom: 12,
+      zoomControl: true,
+      scrollWheelZoom: true,
+    });
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(map);
+
+    overlayLayerRef.current = L.layerGroup().addTo(map);
+    mapRef.current = map;
+
+    const timer = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+
+    return () => {
+      window.clearTimeout(timer);
+      map.remove();
+      mapRef.current = null;
+      overlayLayerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Recenter smoothly when userLocation changes
+  useEffect(() => {
+    if (!mapRef.current || !userLocation) return;
+    mapRef.current.flyTo([userLocation.lat, userLocation.lon], 13, { duration: 0.7 });
+  }, [userLocation?.lat, userLocation?.lon]);
+
+  // Render dynamic layers safely
+  useEffect(() => {
+    const group = overlayLayerRef.current;
+    if (!group) return;
+    group.clearLayers();
+
+    // User location marker + 8 km radius hint
+    if (userLocation) {
+      L.circle([userLocation.lat, userLocation.lon], {
+        radius: 8000,
+        color: '#2563eb',
+        weight: 1,
+        dashArray: '6 6',
+        fillColor: '#3b82f6',
+        fillOpacity: 0.04,
+      }).addTo(group);
+
+      const userPin = L.circleMarker([userLocation.lat, userLocation.lon], {
+        radius: 8,
+        fillColor: '#2563eb',
+        color: '#ffffff',
+        weight: 3,
+        fillOpacity: 1,
+      }).addTo(group);
+      userPin.bindTooltip(safeTooltipNode(userLocation.label), { direction: 'top' });
+    }
+
+    // Active Alert Zones
+    for (const alert of visibleAlerts) {
+      const zone =
+        KARACHI_DISTRICT_LATLON[alert.district] ?? {
+          lat: KARACHI_CENTER.lat,
+          lon: KARACHI_CENTER.lon,
+        };
+      const isCritical = alert.severity === 'Critical';
+      const circle = L.circle([zone.lat, zone.lon], {
+        radius: alert.district === 'All Districts' ? 6500 : 1800,
+        color: isCritical ? '#dc2626' : '#d97706',
+        weight: 2,
+        dashArray: isCritical ? undefined : '6 5',
+        fillColor: isCritical ? '#ef4444' : '#f59e0b',
+        fillOpacity: isCritical ? 0.16 : 0.11,
+      }).addTo(group);
+      circle.bindTooltip(safeTooltipNode(`${alert.severity}: ${alert.title}`), {
+        direction: 'center',
+      });
+      circle.on('click', () => setSelected({ kind: 'alert', data: alert }));
+    }
+
+    // Reported Incident Hotspots & Pins
+    for (const report of visibleReports) {
+      const coords = getReportLatLon(report);
+      const count = report.confirmationsCount ?? 0;
+      const isUrgent = report.urgency === 'Emergency';
+      const color = isUrgent ? '#b91c1c' : '#b45309';
+
+      // Hotspot circle scaled by urgency + community confirmation count
+      L.circle([coords.lat, coords.lon], {
+        radius: 260 + Math.min(900, count * 110) + (isUrgent ? 220 : 0),
+        color,
+        weight: 1.5,
+        fillColor: isUrgent ? '#ef4444' : '#f59e0b',
+        fillOpacity: Math.min(0.42, 0.16 + count * 0.04),
+      }).addTo(group);
+
+      const isSelected =
+        activeSelected?.kind === 'incident' && activeSelected.data.id === report.id;
+      const marker = L.marker([coords.lat, coords.lon], {
+        icon: createPinIcon('!', color, isSelected),
+      }).addTo(group);
+      marker.bindTooltip(
+        safeTooltipNode(
+          `${report.category} · ${count > 0 ? `${count} confirmed` : report.urgency}`
+        ),
+        { direction: 'top' }
+      );
+      marker.on('click', () => setSelected({ kind: 'incident', data: report }));
+    }
+
+    // Real Emergency Facilities
+    for (const facility of visibleFacilities) {
+      const coords = getFacilityLatLon(facility);
+      if (!coords) continue;
+      const meta = LAYER_META.find((l) => l.key === facility.type) ?? LAYER_META[0];
+      const letter =
+        facility.type === 'police'
+          ? 'P'
+          : facility.type === 'fire'
+          ? 'F'
+          : facility.type === 'hospital'
+          ? 'H'
+          : 'S';
+      const isSelected =
+        activeSelected?.kind === 'facility' && activeSelected.data.id === facility.id;
+
+      const marker = L.marker([coords.lat, coords.lon], {
+        icon: createPinIcon(letter, meta.color, isSelected),
+      }).addTo(group);
+      marker.bindTooltip(
+        safeTooltipNode(
+          `${facility.name}${facility.distanceKm !== undefined ? ` (${facility.distanceKm} km)` : ''}`
+        ),
+        { direction: 'top' }
+      );
+      marker.on('click', () => setSelected({ kind: 'facility', data: facility }));
+    }
+
+    // Dashed Route Line to selected facility
+    if (userLocation && activeSelected?.kind === 'facility') {
+      const dest = getFacilityLatLon(activeSelected.data);
+      if (dest) {
+        L.polyline(
+          [
+            [userLocation.lat, userLocation.lon],
+            [dest.lat, dest.lon],
+          ],
+          {
+            color: '#1d4ed8',
+            weight: 3,
+            dashArray: '8 6',
+            opacity: 0.9,
+          }
+        ).addTo(group);
+      }
+    }
+  }, [
+    visibleFacilities,
+    visibleReports,
+    visibleAlerts,
+    userLocation,
+    activeSelected,
+  ]);
 
   const findNearest = (type: FacilityType) => {
     if (!userLocation) {
@@ -156,12 +423,12 @@ export function SafetyMapPage({
     }
     const candidates = facilities.filter((f) => f.type === type);
     if (candidates.length === 0) {
-      onNotify(`No ${type} stations found within 8 km of your selected area.`);
+      onNotify(`No ${type} stations found within 8 km of the selected Karachi area.`);
       return;
     }
     const sorted = [...candidates].sort((a, b) => {
-      const da = a.distanceKm ?? Math.hypot(a.x - 500, a.y - 300);
-      const db = b.distanceKm ?? Math.hypot(b.x - 500, b.y - 300);
+      const da = a.distanceKm ?? 999;
+      const db = b.distanceKm ?? 999;
       return da - db;
     });
     const best = sorted[0];
@@ -170,6 +437,10 @@ export function SafetyMapPage({
     }
     setDistrictFilter('All Districts');
     setSelected({ kind: 'facility', data: best });
+    const coords = getFacilityLatLon(best);
+    if (coords && mapRef.current) {
+      mapRef.current.flyTo([coords.lat, coords.lon], 14, { duration: 0.6 });
+    }
     onNotify(
       `Nearest ${type}: ${best.name}${best.distanceKm !== undefined ? ` (${best.distanceKm} km)` : ''}`,
       'success'
@@ -185,10 +456,16 @@ export function SafetyMapPage({
     }
   };
 
-  const getMarkerStyle = (type: LayerKey) =>
-    LAYER_META.find((l) => l.key === type) ?? LAYER_META[0];
+  const handleConfirm = async (reportId: string) => {
+    setConfirmingId(reportId);
+    try {
+      await onToggleConfirmReport(reportId);
+    } finally {
+      setConfirmingId(null);
+    }
+  };
 
-  const renderDetailIcon = (type: LayerKey) => {
+  const renderDetailIcon = (type: FacilityType | 'incident' | 'alert') => {
     const cls = 'h-5 w-5';
     switch (type) {
       case 'police':
@@ -200,6 +477,7 @@ export function SafetyMapPage({
       case 'shelter':
         return <Building2 className={cls} />;
       case 'incident':
+      case 'alert':
         return <AlertTriangle className={cls} />;
     }
   };
@@ -208,7 +486,7 @@ export function SafetyMapPage({
     const destination =
       typeof f.lat === 'number' && typeof f.lon === 'number'
         ? `${f.lat},${f.lon}`
-        : `${f.name}, ${f.address}`;
+        : `${f.name}, ${f.address}, Karachi`;
     const origin = userLocation ? `&origin=${userLocation.lat},${userLocation.lon}` : '';
     return `https://www.google.com/maps/dir/?api=1${origin}&destination=${encodeURIComponent(
       destination
@@ -219,19 +497,32 @@ export function SafetyMapPage({
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8 lg:py-12">
       <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end">
         <div>
-          <p className="text-xs font-semibold text-blue-700">Live OpenStreetMap Directory</p>
+          <p className="text-xs font-semibold text-blue-700">
+            Karachi Live Street Map · OpenStreetMap Tiles
+          </p>
           <h1 className="font-display mt-2 text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
-            Nearby Safety Map
+            Karachi Safety & Hotspot Map
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600 sm:text-base">
-            Use your real GPS location or search any city to discover actual hospitals,
-            police stations, fire brigades, and shelters within 8 km — plus live submitted incidents.
+            Interactive zoom-and-pan street map of Karachi showing live hospitals, police
+            stations, fire brigades, shelters, active alert zones, and verified incident hotspots.
           </p>
         </div>
         <select
           value={districtFilter}
-          onChange={(e) => setDistrictFilter(e.target.value)}
-          aria-label="Filter incidents by district"
+          onChange={(e) => {
+            const next = e.target.value;
+            setDistrictFilter(next);
+            if (next !== 'All Districts' && KARACHI_DISTRICT_LATLON[next]) {
+              const c = KARACHI_DISTRICT_LATLON[next];
+              mapRef.current?.flyTo([c.lat, c.lon], 13, { duration: 0.6 });
+            } else {
+              mapRef.current?.flyTo([KARACHI_CENTER.lat, KARACHI_CENTER.lon], 12, {
+                duration: 0.6,
+              });
+            }
+          }}
+          aria-label="Filter by Karachi area"
           className="self-start rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-700 focus:outline-none sm:self-auto"
         >
           {DISTRICTS.map((d) => (
@@ -242,7 +533,7 @@ export function SafetyMapPage({
         </select>
       </div>
 
-      {/* Real Location Search + GPS + Nearest Quick Row */}
+      {/* Karachi Search + Quick Areas + GPS */}
       <div className="mt-5 space-y-3 rounded-xl border border-slate-200 bg-white p-4">
         <div className="flex flex-col gap-3 md:flex-row md:items-center">
           <form onSubmit={(e) => void handleCitySearch(e)} className="relative flex flex-1 gap-2">
@@ -252,12 +543,12 @@ export function SafetyMapPage({
                 type="text"
                 value={cityQuery}
                 onChange={(e) => setCityQuery(e.target.value)}
-                placeholder="Search real city or area (e.g., Lahore, Karachi, London)"
-                aria-label="Search city or area"
+                placeholder="Search Karachi area or street (e.g., Clifton Block 5, Saddar, Shahrah-e-Faisal)"
+                aria-label="Search Karachi area or city"
                 className="w-full rounded-md border border-slate-300 py-2 pr-3 pl-9 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
               />
               {cityResults.length > 0 && (
-                <ul className="absolute right-0 left-0 z-20 mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
+                <ul className="absolute right-0 left-0 z-[1000] mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
                   {cityResults.map((place) => (
                     <li key={`${place.lat}-${place.lon}`}>
                       <button
@@ -292,6 +583,26 @@ export function SafetyMapPage({
           </button>
         </div>
 
+        {/* Karachi quick area buttons */}
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-3">
+          <span className="px-1 text-xs font-semibold text-slate-600">Karachi Areas:</span>
+          {KARACHI_QUICK_AREAS.map((area) => (
+            <button
+              key={area}
+              type="button"
+              onClick={() => void jumpToKarachiArea(area)}
+              className={`cursor-pointer whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                districtFilter === area
+                  ? 'border-blue-700 bg-blue-50 text-blue-800'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {area}
+            </button>
+          ))}
+        </div>
+
+        {/* Nearest quick actions */}
         <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
           <span className="px-1 text-xs font-semibold text-slate-600">Find Nearest:</span>
           {(['hospital', 'police', 'fire', 'shelter'] as FacilityType[]).map((type) => (
@@ -340,249 +651,47 @@ export function SafetyMapPage({
         </div>
 
         <span className="text-xs text-slate-500 tabular-nums">
-          {visibleFacilities.length} real facilities · {visibleReports.length} incidents shown
+          {visibleFacilities.length} facilities · {visibleReports.length} hotspots ·{' '}
+          {visibleAlerts.length} alert zones
         </span>
       </div>
 
-      {/* Map + Details Split */}
+      {/* Map + Inspector Split */}
       <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white lg:col-span-8">
           <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2.5">
             <span className="text-xs font-medium text-slate-600">
-              Live Relative Radar Map (8 km radius around selected coordinates)
+              Live Interactive Street Map (Zoom, pan & click pins or hotspots)
             </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(0.9, Number((z - 0.15).toFixed(2))))}
-                aria-label="Zoom out map"
-                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded border border-slate-200 text-slate-600 hover:bg-slate-100"
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-              <span className="w-12 text-center font-mono text-xs text-slate-600 tabular-nums">
-                {Math.round(zoom * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(1.6, Number((z + 0.15).toFixed(2))))}
-                aria-label="Zoom in map"
-                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded border border-slate-200 text-slate-600 hover:bg-slate-100"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoom(1)}
-                aria-label="Reset map zoom"
-                className="ml-1 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded border border-slate-200 text-slate-600 hover:bg-slate-100"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-
-          <div className="relative h-[420px] w-full overflow-auto bg-[#f1f5f9] sm:h-[520px]">
-            <div
-              className="origin-top-left transition-transform duration-150"
-              style={{ width: `${zoom * 100}%`, minWidth: '640px', height: `${zoom * 100}%` }}
+            <button
+              type="button"
+              onClick={() => {
+                setDistrictFilter('All Districts');
+                mapRef.current?.flyTo([KARACHI_CENTER.lat, KARACHI_CENTER.lon], 12, {
+                  duration: 0.6,
+                });
+              }}
+              className="cursor-pointer text-xs font-semibold text-blue-700 hover:underline"
             >
-              <svg
-                viewBox="0 0 1000 600"
-                role="img"
-                aria-label="Interactive nearby safety map displaying real OpenStreetMap stations and reported incidents"
-                className="h-full w-full select-none"
-              >
-                <rect width="1000" height="600" fill="#f1f5f9" />
-
-                {/* Subtle grid lines */}
-                <g stroke="#e2e8f0" strokeWidth="1">
-                  {Array.from({ length: 19 }).map((_, i) => (
-                    <line key={`v-${i}`} x1={(i + 1) * 50} y1="0" x2={(i + 1) * 50} y2="600" />
-                  ))}
-                  {Array.from({ length: 11 }).map((_, i) => (
-                    <line key={`h-${i}`} x1="0" y1={(i + 1) * 50} x2="1000" y2={(i + 1) * 50} />
-                  ))}
-                </g>
-
-                {/* Compass Axes & Distance Rings centered at (500, 300) */}
-                <g fill="none" stroke="#cbd5e1" strokeWidth="1.25" strokeDasharray="6 6">
-                  <circle cx="500" cy="300" r="105" />
-                  <circle cx="500" cy="300" r="210" />
-                  <circle cx="500" cy="300" r="320" />
-                </g>
-                <g stroke="#cbd5e1" strokeWidth="1">
-                  <line x1="500" y1="24" x2="500" y2="576" />
-                  <line x1="30" y1="300" x2="970" y2="300" />
-                </g>
-                <g fill="#64748b" fontSize="11" fontWeight="600" textAnchor="middle">
-                  <text x="500" y="18">NORTH</text>
-                  <text x="500" y="592">SOUTH</text>
-                  <text x="975" y="294" textAnchor="end">EAST</text>
-                  <text x="25" y="294" textAnchor="start">WEST</text>
-                </g>
-
-                {/* Active Route Line + Distance Label */}
-                {userLocation && activeSelected?.kind === 'facility' && (() => {
-                  const fx = activeSelected.data.x;
-                  const fy = activeSelected.data.y;
-                  const mx = (500 + fx) / 2;
-                  const my = (300 + fy) / 2;
-                  const label =
-                    activeSelected.data.distanceKm !== undefined
-                      ? `${activeSelected.data.distanceKm} km`
-                      : 'Saved';
-                  return (
-                    <g>
-                      <line
-                        x1="500"
-                        y1="300"
-                        x2={fx}
-                        y2={fy}
-                        stroke="#1d4ed8"
-                        strokeWidth="3"
-                        strokeDasharray="8 6"
-                        strokeLinecap="round"
-                      />
-                      <rect x={mx - 32} y={my - 11} width="64" height="20" rx="4" fill="#1e3a8a" />
-                      <text x={mx} y={my + 3} textAnchor="middle" fill="#ffffff" fontSize="10" fontWeight="600">
-                        {label}
-                      </text>
-                    </g>
-                  );
-                })()}
-
-                {/* User Real GPS Origin Pin */}
-                {userLocation && (
-                  <g transform="translate(500, 300)">
-                    <circle r="16" fill="#2563eb" opacity="0.2" />
-                    <circle r="8" fill="#2563eb" stroke="#ffffff" strokeWidth="2.5" />
-                    <rect x="-26" y="14" width="52" height="16" rx="4" fill="#1d4ed8" />
-                    <text y="25.5" textAnchor="middle" fontSize="9.5" fontWeight="600" fill="#ffffff">
-                      You
-                    </text>
-                  </g>
-                )}
-
-                {/* Facility Markers */}
-                {visibleFacilities.map((facility) => {
-                  const style = getMarkerStyle(facility.type);
-                  const isSelected =
-                    activeSelected?.kind === 'facility' && activeSelected.data.id === facility.id;
-                  const labelText = facility.name.split(' ').slice(0, 2).join(' ');
-                  return (
-                    <g
-                      key={facility.id}
-                      transform={`translate(${facility.x}, ${facility.y})`}
-                      onClick={() => setSelected({ kind: 'facility', data: facility })}
-                      style={{ cursor: 'pointer' }}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`${facility.name}, ${facility.type}`}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelected({ kind: 'facility', data: facility });
-                        }
-                      }}
-                    >
-                      {isSelected && <circle r="22" fill={style.color} opacity="0.18" />}
-                      <circle
-                        r="14"
-                        fill={isSelected ? style.color : '#ffffff'}
-                        stroke={style.color}
-                        strokeWidth="2.5"
-                      />
-                      <text
-                        y="4.5"
-                        textAnchor="middle"
-                        fontSize="11"
-                        fontWeight="700"
-                        fill={isSelected ? '#ffffff' : style.color}
-                      >
-                        {facility.type === 'police'
-                          ? 'P'
-                          : facility.type === 'fire'
-                          ? 'F'
-                          : facility.type === 'hospital'
-                          ? 'H'
-                          : 'S'}
-                      </text>
-                      <rect
-                        x="-50"
-                        y="18"
-                        width="100"
-                        height="18"
-                        rx="4"
-                        fill="#ffffff"
-                        fillOpacity="0.94"
-                        stroke="#cbd5e1"
-                        strokeWidth="0.75"
-                      />
-                      <text y="30" textAnchor="middle" fontSize="10" fontWeight="600" fill="#1e293b">
-                        {labelText}
-                      </text>
-                    </g>
-                  );
-                })}
-
-                {/* Real Incident Markers */}
-                {visibleReports.map((report) => {
-                  const isSelected =
-                    activeSelected?.kind === 'incident' && activeSelected.data.id === report.id;
-                  return (
-                    <g
-                      key={report.id}
-                      transform={`translate(${report.mapX}, ${report.mapY})`}
-                      onClick={() => setSelected({ kind: 'incident', data: report })}
-                      style={{ cursor: 'pointer' }}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`Incident: ${report.category} at ${report.location}`}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelected({ kind: 'incident', data: report });
-                        }
-                      }}
-                    >
-                      {isSelected && <circle r="21" fill="#d97706" opacity="0.22" />}
-                      <polygon
-                        points="0,-14 14,10 -14,10"
-                        fill={isSelected ? '#b45309' : '#fef3c7'}
-                        stroke="#b45309"
-                        strokeWidth="2"
-                      />
-                      <text
-                        y="6"
-                        textAnchor="middle"
-                        fontSize="11"
-                        fontWeight="700"
-                        fill={isSelected ? '#ffffff' : '#92400e'}
-                      >
-                        !
-                      </text>
-                    </g>
-                  );
-                })}
-
-                {/* Empty overlay hint */}
-                {!userLocation && visibleFacilities.length === 0 && visibleReports.length === 0 && (
-                  <text x="500" y="304" textAnchor="middle" fill="#64748b" fontSize="14" fontWeight="600">
-                    Search a city or click &ldquo;Use My GPS&rdquo; to load real nearby stations
-                  </text>
-                )}
-              </svg>
-            </div>
+              Reset Karachi View
+            </button>
           </div>
+
+          <div
+            ref={mapContainerRef}
+            className="relative z-0 h-[440px] w-full bg-slate-100 sm:h-[540px]"
+            aria-label="Interactive Karachi street map with emergency stations and incident hotspots"
+          />
 
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
             <span><strong>P</strong> Police</span>
             <span><strong>F</strong> Fire & Rescue</span>
             <span><strong>H</strong> Hospital</span>
             <span><strong>S</strong> Shelter</span>
-            <span><strong>!</strong> Reported Incident</span>
-            <span className="ml-auto text-[11px] text-slate-500">Data © OpenStreetMap contributors</span>
+            <span><strong>!</strong> Incident Hotspot</span>
+            <span className="ml-auto text-[11px] text-slate-500">
+              Tiles & data © OpenStreetMap contributors
+            </span>
           </div>
         </div>
 
@@ -629,7 +738,7 @@ export function SafetyMapPage({
                         </a>
                       ) : (
                         <span className="font-sans text-xs font-normal text-slate-500">
-                          Not listed in OpenStreetMap — use Emergency SOS numbers.
+                          Not listed in OpenStreetMap — dial 15 / 1122 / 16 in emergencies.
                         </span>
                       )}
                     </dd>
@@ -639,8 +748,8 @@ export function SafetyMapPage({
                     <dd className="mt-0.5 leading-relaxed text-slate-700">
                       {activeSelected.data.capacityNote ||
                         (activeSelected.data.source === 'db'
-                          ? 'Verified municipal record saved by administrator'
-                          : 'Live OpenStreetMap record')}
+                          ? 'Verified record saved by administrator'
+                          : 'Live OpenStreetMap station')}
                     </dd>
                   </div>
                 </dl>
@@ -669,7 +778,9 @@ export function SafetyMapPage({
                     type="button"
                     onClick={() =>
                       onStartReportAt(
-                        activeSelected.data.district,
+                        KARACHI_DISTRICT_LATLON[activeSelected.data.district]
+                          ? activeSelected.data.district
+                          : 'Saddar',
                         `Near ${activeSelected.data.name}`
                       )
                     }
@@ -683,7 +794,7 @@ export function SafetyMapPage({
               <div>
                 <div className="flex items-center gap-2 text-xs font-semibold text-amber-800">
                   {renderDetailIcon('incident')}
-                  <span>Reported Incident · {activeSelected.data.status}</span>
+                  <span>Incident Hotspot · {activeSelected.data.status}</span>
                 </div>
                 <h2 className="font-display mt-3 text-xl font-bold text-slate-900">
                   {activeSelected.data.category}
@@ -700,9 +811,12 @@ export function SafetyMapPage({
                     </dd>
                   </div>
                   <div className="py-3">
-                    <dt className="text-xs text-slate-500">Urgency</dt>
-                    <dd className="mt-0.5 font-medium text-slate-900">
-                      {activeSelected.data.urgency}
+                    <dt className="text-xs text-slate-500">Urgency & Community Verification</dt>
+                    <dd className="mt-0.5 flex items-center justify-between gap-2 font-medium text-slate-900">
+                      <span>{activeSelected.data.urgency}</span>
+                      <span className="text-xs font-semibold text-emerald-700 tabular-nums">
+                        {activeSelected.data.confirmationsCount ?? 0} confirmed
+                      </span>
                     </dd>
                   </div>
                   <div className="py-3">
@@ -713,7 +827,23 @@ export function SafetyMapPage({
                   </div>
                 </dl>
 
-                <div className="mt-5 flex flex-wrap gap-3">
+                <div className="mt-5 flex flex-wrap gap-2.5">
+                  <button
+                    type="button"
+                    disabled={confirmingId === activeSelected.data.id}
+                    onClick={() => void handleConfirm(activeSelected.data.id)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3.5 py-2 text-xs font-semibold transition-colors ${
+                      activeSelected.data.userConfirmed
+                        ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                        : 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    }`}
+                  >
+                    <ThumbsUp className="h-3.5 w-3.5" />
+                    {activeSelected.data.userConfirmed ? 'Confirmed' : 'Confirm / Me Too'}
+                    <span className="font-mono tabular-nums">
+                      ({activeSelected.data.confirmationsCount ?? 0})
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => copyAddress(activeSelected.data.location)}
@@ -724,17 +854,34 @@ export function SafetyMapPage({
                   </button>
                 </div>
               </div>
+            ) : activeSelected?.kind === 'alert' ? (
+              <div>
+                <div className="flex items-center gap-2 text-xs font-semibold text-red-700">
+                  {renderDetailIcon('alert')}
+                  <span>{activeSelected.data.severity} Alert Zone</span>
+                </div>
+                <h2 className="font-display mt-3 text-xl font-bold text-slate-900">
+                  {activeSelected.data.title}
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  {activeSelected.data.district} · {activeSelected.data.category}
+                </p>
+                <p className="mt-4 text-sm leading-relaxed text-slate-700">
+                  {activeSelected.data.summary}
+                </p>
+              </div>
             ) : (
               <div className="py-8 text-center">
-                <p className="text-sm font-semibold text-slate-900">No location selected yet</p>
+                <p className="text-sm font-semibold text-slate-900">Explore Karachi Map</p>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
-                  Click <strong>Use My GPS</strong> or search your city above to fetch real nearby hospitals, police precincts, fire stations, and shelters.
+                  Select a Karachi area button above or click <strong>Use My GPS</strong> to load
+                  real hospitals, police stations, fire brigades, and shelters.
                 </p>
               </div>
             )}
           </div>
 
-          {/* Quick Directory List */}
+          {/* Stations list */}
           <div className="rounded-xl border border-slate-200 bg-white p-5">
             <h3 className="text-xs font-semibold text-slate-900">
               Stations in View ({visibleFacilities.length})
@@ -747,7 +894,13 @@ export function SafetyMapPage({
                   <li key={f.id}>
                     <button
                       type="button"
-                      onClick={() => setSelected({ kind: 'facility', data: f })}
+                      onClick={() => {
+                        setSelected({ kind: 'facility', data: f });
+                        const c = getFacilityLatLon(f);
+                        if (c && mapRef.current) {
+                          mapRef.current.flyTo([c.lat, c.lon], 15, { duration: 0.5 });
+                        }
+                      }}
                       className={`flex w-full cursor-pointer items-center justify-between gap-2 py-2.5 text-left text-xs transition-colors ${
                         isSel ? 'font-semibold text-blue-700' : 'text-slate-700 hover:text-slate-950'
                       }`}
@@ -762,7 +915,8 @@ export function SafetyMapPage({
               })}
               {visibleFacilities.length === 0 && (
                 <li className="py-3 text-xs text-slate-500">
-                  No stations loaded yet. Search a city or use GPS to find real nearby services.
+                  Click any Karachi area button or <strong>Use My GPS</strong> to fetch nearby
+                  services.
                 </li>
               )}
             </ul>

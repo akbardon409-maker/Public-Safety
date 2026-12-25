@@ -50,7 +50,7 @@ export function AlertsPage({
   // Subscription form state
   const [email, setEmail] = useState(subscription?.email ?? '');
   const [phone, setPhone] = useState(subscription?.phone ?? '');
-  const [subDistrict, setSubDistrict] = useState(subscription?.district ?? 'Central Civic');
+  const [subDistrict, setSubDistrict] = useState(subscription?.district ?? 'Saddar');
   const [subCats, setSubCats] = useState<AlertCategory[]>(
     subscription?.categories ?? ['Weather', 'Crime', 'Traffic']
   );

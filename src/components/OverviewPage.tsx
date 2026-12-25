@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  CheckCircle2,
   CloudRain,
   Copy,
   LocateFixed,
@@ -31,6 +32,7 @@ interface OverviewPageProps {
   lang?: Lang;
   onNavigate: (route: PageRoute) => void;
   onOpenDirectoryTab: (tab: 'numbers' | 'guides' | 'plan') => void;
+  onOpenCheckIn?: () => void;
   onNotify: (text: string, tone?: 'neutral' | 'success' | 'urgent') => void;
 }
 
@@ -47,6 +49,7 @@ export function OverviewPage({
   lang = 'en',
   onNavigate,
   onOpenDirectoryTab,
+  onOpenCheckIn,
   onNotify,
 }: OverviewPageProps) {
   const tx = t(lang);
@@ -98,6 +101,16 @@ export function OverviewPage({
             >
               {tx.viewAlerts} ({alerts.length})
             </button>
+            {onOpenCheckIn && (
+              <button
+                type="button"
+                onClick={onOpenCheckIn}
+                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100"
+              >
+                <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                I&apos;m Safe Check-In
+              </button>
+            )}
           </div>
         </div>
 

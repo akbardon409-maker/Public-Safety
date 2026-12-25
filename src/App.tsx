@@ -8,10 +8,12 @@ import { Header } from './components/Header';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { OverviewPage } from './components/OverviewPage';
 import { ReportPage } from './components/ReportPage';
+import { SafetyCheckInModal } from './components/SafetyCheckInModal';
 import { SafetyMapPage } from './components/SafetyMapPage';
 import { SosModal } from './components/SosModal';
 import { Toast, type ToastMessage } from './components/Toast';
 import {
+  KARACHI_CENTER,
   PREPAREDNESS_GUIDES,
   REGION_PROFILES,
 } from './data/safetyData';
@@ -38,6 +40,15 @@ export default function App() {
   const [authMode, setAuthMode] = useState<'login' | 'register' | 'admin'>('login');
   const [directoryTab, setDirectoryTab] = useState<DirectoryTab>('numbers');
   const [sosOpen, setSosOpen] = useState(false);
+  const [checkInOpen, setCheckInOpen] = useState(false);
+  const [incomingSafeCode, setIncomingSafeCode] = useState<string | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('safe')?.trim() || null;
+    } catch {
+      return null;
+    }
+  });
 
   // In-memory JWT session only (never stored in localStorage)
   const [authToken, setAuthToken] = useState<string | null>(null);
@@ -141,7 +152,7 @@ export default function App() {
   }, []);
 
   const loadLiveArea = useCallback(
-    async (lat: number, lon: number, labelHint?: string) => {
+    async (lat: number, lon: number, labelHint?: string, silent = false) => {
       setLoadingLive(true);
       setUserLocation({
         lat,
@@ -161,11 +172,13 @@ export default function App() {
         if (facResult.status === 'fulfilled') {
           setLiveFacilities(facResult.value.facilities);
           if (!resolvedLabel) resolvedLabel = facResult.value.placeName;
-          notify(
-            `Loaded ${facResult.value.facilities.length} real nearby facilities.`,
-            'success'
-          );
-        } else {
+          if (!silent) {
+            notify(
+              `Loaded ${facResult.value.facilities.length} real nearby facilities.`,
+              'success'
+            );
+          }
+        } else if (!silent) {
           notify('Weather loaded, but nearby station lookup timed out. Try again.', 'urgent');
         }
         if (resolvedLabel) {
@@ -200,6 +213,12 @@ export default function App() {
     void refreshAlerts();
     void refreshReports();
     void refreshFacilities();
+    // Auto-load Karachi live weather & nearby OpenStreetMap stations as default base
+    void loadLiveArea(KARACHI_CENTER.lat, KARACHI_CENTER.lon, KARACHI_CENTER.label, true);
+    if (incomingSafeCode) {
+      setCheckInOpen(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshAlerts, refreshReports, refreshFacilities]);
 
   // Apply language, RTL direction, and accessibility text scale
@@ -257,9 +276,10 @@ export default function App() {
           data.type === 'report_created' ||
           data.type === 'report_updated' ||
           data.type === 'report_deleted' ||
-          data.type === 'sos_created'
+          data.type === 'sos_created' ||
+          data.type === 'checkin_created'
         ) {
-          if (data.type !== 'sos_created') {
+          if (data.type !== 'sos_created' && data.type !== 'checkin_created') {
             void refreshReports();
           }
           setAdminRefreshKey((k) => k + 1);
@@ -277,6 +297,7 @@ export default function App() {
     source.addEventListener('report_updated', handleLive as EventListener);
     source.addEventListener('report_deleted', handleLive as EventListener);
     source.addEventListener('sos_created', handleLive as EventListener);
+    source.addEventListener('checkin_created', handleLive as EventListener);
     source.onmessage = handleLive;
 
     return () => {
@@ -358,6 +379,34 @@ export default function App() {
         notify('Report removed.', 'success');
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Unable to delete report.', 'urgent');
+      }
+    },
+    [authToken, notify]
+  );
+
+  const handleToggleConfirmReport = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.toggleReportConfirm(id, authToken);
+        setReports((prev) =>
+          prev.map((r) =>
+            r.id === id
+              ? {
+                  ...r,
+                  confirmationsCount: res.confirmationsCount,
+                  userConfirmed: res.userConfirmed,
+                }
+              : r
+          )
+        );
+        notify(
+          res.userConfirmed
+            ? `Report confirmed (${res.confirmationsCount} total).`
+            : 'Confirmation removed.',
+          res.userConfirmed ? 'success' : 'neutral'
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Could not update confirmation.', 'urgent');
       }
     },
     [authToken, notify]
@@ -527,6 +576,7 @@ export default function App() {
             lang={lang}
             onNavigate={navigate}
             onOpenDirectoryTab={handleOpenDirectoryTab}
+            onOpenCheckIn={() => setCheckInOpen(true)}
             onNotify={notify}
           />
         )}
@@ -548,10 +598,12 @@ export default function App() {
           <SafetyMapPage
             facilities={allFacilities}
             reports={enrichedReports}
+            alerts={alerts}
             userLocation={userLocation}
             loadingLive={loadingLive}
             onSelectCoordinates={loadLiveArea}
             onDetectGps={detectGpsLocation}
+            onToggleConfirmReport={handleToggleConfirmReport}
             onStartReportAt={handleStartReportAt}
             onNotify={notify}
           />
@@ -568,6 +620,7 @@ export default function App() {
             onClearPrefill={() => setReportPrefill(null)}
             onReportCreated={handleReportCreated}
             onDeleteReport={(id) => void handleDeleteReport(id)}
+            onToggleConfirmReport={handleToggleConfirmReport}
             onOpenSos={() => setSosOpen(true)}
             onOpenAuth={() => handleOpenAuth('login')}
             onNotify={notify}
@@ -655,6 +708,24 @@ export default function App() {
         contacts={contacts}
         sosLog={sosLog}
         onLogSos={handleLogSos}
+        onOpenCheckIn={() => setCheckInOpen(true)}
+        onNotify={notify}
+      />
+
+      <SafetyCheckInModal
+        open={checkInOpen}
+        onClose={() => setCheckInOpen(false)}
+        currentUser={currentUser}
+        authToken={authToken}
+        sharedCode={incomingSafeCode}
+        onClearSharedCode={() => {
+          setIncomingSafeCode(null);
+          try {
+            window.history.replaceState({}, '', window.location.pathname);
+          } catch {
+            // Ignore history error
+          }
+        }}
         onNotify={notify}
       />
 

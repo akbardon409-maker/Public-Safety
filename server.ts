@@ -10,11 +10,15 @@ import helmet from 'helmet';
 import jwt from 'jsonwebtoken';
 import {
   DISTRICT_COORDS,
+  KARACHI_DISTRICT_LATLON,
   UPLOADS_DIR,
+  canDepartmentHandleCategory,
   deletePhotoFromDisk,
   getDb,
   mapAlertRow,
+  mapCheckInRow,
   mapFacilityRow,
+  mapNotificationLogRow,
   mapReportRow,
   mapUserRow,
   recordAudit,
@@ -22,8 +26,15 @@ import {
   toAdminReport,
   toPublicReport,
   toPublicUser,
+  type AdminDepartment,
   type UserRole,
 } from './server/store.ts';
+import {
+  dispatchAlertNotifications,
+  getNotificationConfigStatus,
+  sendEmailNotification,
+  sendSmsNotification,
+} from './server/notifications.ts';
 import {
   buildOtpAuthUri,
   generateTotpSecret,
@@ -33,6 +44,7 @@ import {
   adminSetupSchema,
   adminUpdateReportSchema,
   createAlertSchema,
+  createCheckInSchema,
   createFacilitySchema,
   createReportSchema,
   disableTwoFactorSchema,
@@ -42,8 +54,10 @@ import {
   resetPasswordSchema,
   sosLogSchema,
   subscriptionSchema,
+  testNotificationSchema,
   totpCodeSchema,
   updateAlertSchema,
+  updateUserRoleSchema,
   userStatusSchema,
   verifyTwoFactorLoginSchema,
 } from './server/validation.ts';
@@ -79,6 +93,7 @@ interface TokenPayload {
   sub: string;
   email: string;
   role: UserRole;
+  department?: AdminDepartment;
   name: string;
   isEnvAdmin?: boolean;
   purpose?: 'session' | '2fa';
@@ -152,7 +167,7 @@ function resolveToken(req: Request): TokenPayload | null {
     if (decoded.purpose && decoded.purpose !== 'session') return null;
     if (decoded.isEnvAdmin) {
       if (!HAS_ENV_ADMIN || decoded.email !== ENV_ADMIN_EMAIL) return null;
-      return decoded;
+      return { ...decoded, department: 'all' };
     }
     const db = getDb();
     const row = db
@@ -165,12 +180,48 @@ function resolveToken(req: Request): TokenPayload | null {
       sub: user.id,
       email: user.email,
       role: user.role,
+      department: user.department ?? 'all',
       name: user.name,
       purpose: 'session',
     };
   } catch {
     return null;
   }
+}
+
+function getVoterKey(req: Request): string {
+  const auth = resolveToken(req);
+  if (auth) return `u:${auth.sub}`;
+  const rawIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'anon').split(',')[0].trim();
+  const ua = String(req.headers['user-agent'] || '').slice(0, 80);
+  return `a:${sha256(`${rawIp}|${ua}`).slice(0, 24)}`;
+}
+
+function resolveReportLatLon(
+  district: string,
+  locationText: string,
+  explicitLat?: number,
+  explicitLon?: number
+): { lat: number; lon: number } {
+  if (typeof explicitLat === 'number' && typeof explicitLon === 'number') {
+    return { lat: explicitLat, lon: explicitLon };
+  }
+  const gpsMatch = locationText.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/);
+  if (gpsMatch) {
+    const lat = Number(gpsMatch[1]);
+    const lon = Number(gpsMatch[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      return { lat, lon };
+    }
+  }
+  const base = KARACHI_DISTRICT_LATLON[district] ?? { lat: 24.8607, lon: 67.0011 };
+  // Small spread (~200-400m) so multiple reports in the same Karachi district remain visible
+  const dLat = (crypto.randomInt(-30, 31) / 10000);
+  const dLon = (crypto.randomInt(-35, 36) / 10000);
+  return {
+    lat: Number((base.lat + dLat).toFixed(5)),
+    lon: Number((base.lon + dLon).toFixed(5)),
+  };
 }
 
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -186,6 +237,15 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   if (!req.auth || req.auth.role !== 'admin') {
     res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
+  next();
+}
+
+function requireSuperAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const dept = req.auth?.department ?? 'all';
+  if (!req.auth || req.auth.role !== 'admin' || dept !== 'all') {
+    res.status(403).json({ error: 'Super Administrator privileges required for this action.' });
     return;
   }
   next();
@@ -303,7 +363,7 @@ async function startServer() {
           name: auth.name,
           email: auth.email,
           phone: '',
-          district: 'Central Civic',
+          district: 'Saddar',
           role: 'admin',
           status: 'active',
           emailVerified: true,
@@ -357,7 +417,7 @@ async function startServer() {
     db.prepare(`
       INSERT INTO users (id, name, email, phone, district, role, status, password_hash, email_verified, totp_enabled, created_at, last_login_at)
       VALUES (?, ?, ?, ?, ?, 'citizen', 'active', ?, 0, 0, ?, ?)
-    `).run(id, name, email, phone || '', district || 'Central Civic', passwordHash, now, now);
+    `).run(id, name, email, phone || '', district || 'Saddar', passwordHash, now, now);
 
     const created = mapUserRow(
       db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>
@@ -388,7 +448,7 @@ async function startServer() {
   });
 
   // --- Forgot & Reset Password ---
-  app.post('/api/auth/forgot-password', authLimiter, (req, res) => {
+  app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
     const parsed = forgotPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json(formatZodError(parsed.error));
@@ -415,10 +475,24 @@ async function startServer() {
       'INSERT INTO password_resets (id, user_id, email, token_hash, expires_at, used) VALUES (?, ?, ?, ?, ?, 0)'
     ).run(`rst-${Date.now()}`, String(row.id), email, tokenHash, expiresAt);
 
-    // Since no SMTP server is configured in this workspace, return the one-time demo reset code
-    // explicitly labeled for local preview testing only.
+    const cfg = getNotificationConfigStatus();
+    if (cfg.emailConfigured) {
+      const delivery = await sendEmailNotification(
+        email,
+        'CivicShield Password Reset Code',
+        `Your one-time CivicShield password reset code is: ${rawCode}\nThis code expires in 15 minutes.`
+      );
+      if (delivery.status === 'sent') {
+        res.json({
+          message: 'A 6-digit reset code has been sent to your email address (valid for 15 minutes).',
+        });
+        return;
+      }
+    }
+
+    // Preview fallback only when no SMTP/Resend provider is configured
     res.json({
-      message: 'Reset code generated (valid for 15 minutes).',
+      message: 'Reset code generated (valid for 15 minutes). Configure SMTP or Resend to email codes automatically.',
       previewResetCode: rawCode,
     });
   });
@@ -547,7 +621,7 @@ async function startServer() {
 
     db.prepare(`
       INSERT INTO users (id, name, email, phone, district, role, status, password_hash, email_verified, totp_enabled, created_at, last_login_at)
-      VALUES (?, ?, ?, '', 'Central Civic', 'admin', 'active', ?, 1, 0, ?, ?)
+      VALUES (?, ?, ?, '', 'Saddar', 'admin', 'active', ?, 1, 0, ?, ?)
     `).run(id, name, email, passwordHash, now, now);
 
     const admin = mapUserRow(
@@ -592,7 +666,7 @@ async function startServer() {
             name: 'System Administrator',
             email: ENV_ADMIN_EMAIL,
             phone: '',
-            district: 'Central Civic',
+            district: 'Saddar',
             role: 'admin',
             status: 'active',
             emailVerified: true,
@@ -861,11 +935,24 @@ async function startServer() {
   });
 
   // --- Public Reports API ---
-  app.get('/api/reports', (_req, res) => {
+  app.get('/api/reports', (req, res) => {
+    const voterKey = getVoterKey(req);
     const rows = db
       .prepare('SELECT * FROM reports ORDER BY sort_ts DESC')
       .all() as Record<string, unknown>[];
-    res.json({ reports: rows.map((r) => toPublicReport(mapReportRow(r))) });
+    const confirmedRows = db
+      .prepare('SELECT report_id FROM report_confirmations WHERE voter_key = ?')
+      .all(voterKey) as { report_id: string }[];
+    const confirmedSet = new Set(confirmedRows.map((c) => c.report_id));
+    res.json({
+      reports: rows.map((r) => {
+        const mapped = mapReportRow(r);
+        return {
+          ...toPublicReport(mapped),
+          userConfirmed: confirmedSet.has(mapped.id),
+        };
+      }),
+    });
   });
 
   app.get('/api/reports/track/:refCode', (req, res) => {
@@ -877,7 +964,14 @@ async function startServer() {
       res.status(404).json({ error: 'No report found with that reference code.' });
       return;
     }
-    res.json({ report: toPublicReport(mapReportRow(row)) });
+    const mapped = mapReportRow(row);
+    const voterKey = getVoterKey(req);
+    const voted = db
+      .prepare('SELECT 1 FROM report_confirmations WHERE report_id = ? AND voter_key = ?')
+      .get(mapped.id, voterKey);
+    res.json({
+      report: { ...toPublicReport(mapped), userConfirmed: Boolean(voted) },
+    });
   });
 
   app.get('/api/reports/mine', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -901,9 +995,10 @@ async function startServer() {
 
     const auth = resolveToken(req);
     const data = parsed.data;
-    const base = DISTRICT_COORDS[data.district] ?? { x: 485, y: 295 };
+    const base = DISTRICT_COORDS[data.district] ?? { x: 485, y: 310 };
     const mapX = Math.min(940, Math.max(60, base.x + crypto.randomInt(-45, 45)));
     const mapY = Math.min(540, Math.max(60, base.y + crypto.randomInt(-35, 35)));
+    const coords = resolveReportLatLon(data.district, data.location, data.lat, data.lon);
     const photoFilename = data.photoDataUrl ? savePhotoToDisk(data.photoDataUrl) : null;
 
     const id = `rep-${Date.now()}-${crypto.randomInt(100, 999)}`;
@@ -914,8 +1009,9 @@ async function startServer() {
       INSERT INTO reports (
         id, reference_code, owner_user_id, category, urgency, location, district,
         occurred_at, created_at, description, anonymous, reporter_name, reporter_phone,
-        reporter_email, photo_filename, status, admin_note, updated_at, map_x, map_y, sort_ts
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted', NULL, NULL, ?, ?, ?)
+        reporter_email, photo_filename, status, admin_note, updated_at, lat, lon,
+        confirmations_count, map_x, map_y, sort_ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted', NULL, NULL, ?, ?, 0, ?, ?, ?)
     `).run(
       id,
       referenceCode,
@@ -932,6 +1028,8 @@ async function startServer() {
       data.anonymous ? null : data.reporterPhone ?? null,
       data.anonymous ? null : data.reporterEmail ?? null,
       photoFilename,
+      coords.lat,
+      coords.lon,
       mapX,
       mapY,
       Date.now()
@@ -945,6 +1043,46 @@ async function startServer() {
     res.status(201).json({ report: publicPayload });
   });
 
+  app.post('/api/reports/:id/confirm', reportLimiter, (req, res) => {
+    const row = db
+      .prepare('SELECT * FROM reports WHERE id = ? LIMIT 1')
+      .get(req.params.id) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Report not found.' });
+      return;
+    }
+    const reportId = String(row.id);
+    const voterKey = getVoterKey(req);
+    const existing = db
+      .prepare('SELECT 1 FROM report_confirmations WHERE report_id = ? AND voter_key = ?')
+      .get(reportId, voterKey);
+
+    let userConfirmed: boolean;
+    if (existing) {
+      db.prepare('DELETE FROM report_confirmations WHERE report_id = ? AND voter_key = ?').run(
+        reportId,
+        voterKey
+      );
+      userConfirmed = false;
+    } else {
+      db.prepare(
+        'INSERT INTO report_confirmations (report_id, voter_key, created_at) VALUES (?, ?, ?)'
+      ).run(reportId, voterKey, new Date().toISOString());
+      userConfirmed = true;
+    }
+
+    const totalRow = db
+      .prepare('SELECT COUNT(*) as c FROM report_confirmations WHERE report_id = ?')
+      .get(reportId) as { c: number };
+    const confirmationsCount = Number(totalRow.c);
+    db.prepare('UPDATE reports SET confirmations_count = ? WHERE id = ?').run(
+      confirmationsCount,
+      reportId
+    );
+    broadcastEvent('report_updated', { id: reportId, confirmationsCount });
+    res.json({ id: reportId, confirmationsCount, userConfirmed });
+  });
+
   app.delete('/api/reports/:id', requireAuth, (req: AuthenticatedRequest, res) => {
     const auth = req.auth!;
     const row = db
@@ -955,7 +1093,9 @@ async function startServer() {
       return;
     }
     const target = mapReportRow(row);
-    if (auth.role !== 'admin' && target.ownerUserId !== auth.sub) {
+    const isAllowedAdmin =
+      auth.role === 'admin' && canDepartmentHandleCategory(auth.department, target.category);
+    if (!isAllowedAdmin && target.ownerUserId !== auth.sub) {
       res.status(403).json({ error: 'You do not have permission to delete this report.' });
       return;
     }
@@ -966,6 +1106,106 @@ async function startServer() {
     }
     broadcastEvent('report_deleted', { id: target.id });
     res.json({ ok: true });
+  });
+
+  // --- "I'm Safe" Check-In & Family Live-Share ---
+  app.get('/api/safety-checkins', (_req, res) => {
+    const rows = db
+      .prepare('SELECT * FROM safety_checkins ORDER BY sort_ts DESC LIMIT 20')
+      .all() as Record<string, unknown>[];
+    res.json({
+      checkIns: rows.map((r) => {
+        const mapped = mapCheckInRow(r);
+        return {
+          id: mapped.id,
+          shareCode: mapped.shareCode,
+          displayName: mapped.displayName,
+          status: mapped.status,
+          locationLabel: mapped.locationLabel,
+          lat: mapped.lat ?? undefined,
+          lon: mapped.lon ?? undefined,
+          message: mapped.message,
+          createdAt: mapped.createdAt,
+        };
+      }),
+    });
+  });
+
+  app.get('/api/safety-checkins/:shareCode', (req, res) => {
+    const code = req.params.shareCode.trim().toUpperCase();
+    const row = db
+      .prepare('SELECT * FROM safety_checkins WHERE UPPER(share_code) = ? LIMIT 1')
+      .get(code) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Safety check-in link not found.' });
+      return;
+    }
+    const mapped = mapCheckInRow(row);
+    res.json({
+      checkIn: {
+        id: mapped.id,
+        shareCode: mapped.shareCode,
+        displayName: mapped.displayName,
+        status: mapped.status,
+        locationLabel: mapped.locationLabel,
+        lat: mapped.lat ?? undefined,
+        lon: mapped.lon ?? undefined,
+        message: mapped.message,
+        createdAt: mapped.createdAt,
+      },
+    });
+  });
+
+  app.post('/api/safety-checkins', reportLimiter, (req: AuthenticatedRequest, res) => {
+    const parsed = createCheckInSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json(formatZodError(parsed.error));
+      return;
+    }
+    const auth = resolveToken(req);
+    const id = `chk-${Date.now()}-${crypto.randomInt(100, 999)}`;
+    const shareCode = `SAFE-${crypto.randomBytes(2).toString('hex').toUpperCase()}-${crypto.randomInt(10, 99)}`;
+    const createdAt = formatNowShort();
+
+    db.prepare(`
+      INSERT INTO safety_checkins
+      (id, share_code, user_id, display_name, status, location_label, lat, lon, message, created_at, sort_ts)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      shareCode,
+      auth?.sub ?? null,
+      parsed.data.displayName,
+      parsed.data.status,
+      parsed.data.locationLabel,
+      parsed.data.lat ?? null,
+      parsed.data.lon ?? null,
+      parsed.data.message || (parsed.data.status === 'safe' ? 'I am safe in this area.' : 'Need urgent help at my location.'),
+      createdAt,
+      Date.now()
+    );
+
+    const created = mapCheckInRow(
+      db.prepare('SELECT * FROM safety_checkins WHERE id = ?').get(id) as Record<string, unknown>
+    );
+    broadcastEvent('checkin_created', {
+      shareCode: created.shareCode,
+      status: created.status,
+      locationLabel: created.locationLabel,
+    });
+    res.status(201).json({
+      checkIn: {
+        id: created.id,
+        shareCode: created.shareCode,
+        displayName: created.displayName,
+        status: created.status,
+        locationLabel: created.locationLabel,
+        lat: created.lat ?? undefined,
+        lon: created.lon ?? undefined,
+        message: created.message,
+        createdAt: created.createdAt,
+      },
+    });
   });
 
   // --- SOS Check-in Log ---
@@ -1005,14 +1245,16 @@ async function startServer() {
     res.status(201).json({ entry });
   });
 
-  // --- Admin Protected Routes ---
-  app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
+  // --- Admin Protected Routes (Department-Scoped RBAC) ---
+  app.get('/api/admin/overview', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const dept = req.auth!.department ?? 'all';
     const alerts = (
       db.prepare('SELECT * FROM alerts ORDER BY sort_ts DESC').all() as Record<string, unknown>[]
     ).map(mapAlertRow);
-    const reports = (
+    const allReports = (
       db.prepare('SELECT * FROM reports ORDER BY sort_ts DESC').all() as Record<string, unknown>[]
     ).map(mapReportRow);
+    const reports = allReports.filter((r) => canDepartmentHandleCategory(dept, r.category));
 
     const citizensCount = (
       db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'citizen'").get() as { c: number }
@@ -1022,6 +1264,14 @@ async function startServer() {
     ).c;
     const sosLogsCount = (
       db.prepare('SELECT COUNT(*) as c FROM sos_logs').get() as { c: number }
+    ).c;
+    const checkInsCount = (
+      db.prepare('SELECT COUNT(*) as c FROM safety_checkins').get() as { c: number }
+    ).c;
+    const notificationsSentCount = (
+      db.prepare("SELECT COUNT(*) as c FROM notification_logs WHERE status = 'sent'").get() as {
+        c: number;
+      }
     ).c;
 
     const reportsByStatus = {
@@ -1052,6 +1302,7 @@ async function startServer() {
     }));
 
     res.json({
+      departmentScope: dept,
       stats: {
         activeAlerts: alerts.length,
         criticalAlerts: alerts.filter((a) => a.severity === 'Critical').length,
@@ -1060,6 +1311,8 @@ async function startServer() {
         citizensCount,
         subscriptionsCount,
         sosLogsCount,
+        checkInsCount,
+        notificationsSentCount,
       },
       reportsByStatus,
       reportsByCategory,
@@ -1072,11 +1325,15 @@ async function startServer() {
     });
   });
 
-  app.get('/api/admin/reports', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/admin/reports', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const dept = req.auth!.department ?? 'all';
     const rows = db
       .prepare('SELECT * FROM reports ORDER BY sort_ts DESC')
       .all() as Record<string, unknown>[];
-    res.json({ reports: rows.map((r) => toAdminReport(mapReportRow(r))) });
+    const filtered = rows
+      .map(mapReportRow)
+      .filter((r) => canDepartmentHandleCategory(dept, r.category));
+    res.json({ reports: filtered.map(toAdminReport) });
   });
 
   app.patch('/api/admin/reports/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -1093,6 +1350,13 @@ async function startServer() {
       return;
     }
     const current = mapReportRow(row);
+    const dept = req.auth!.department ?? 'all';
+    if (!canDepartmentHandleCategory(dept, current.category)) {
+      res.status(403).json({
+        error: `Your department desk (${dept}) does not handle "${current.category}" reports.`,
+      });
+      return;
+    }
     const updatedAt = formatNowShort();
     const nextNote = parsed.data.adminNote !== undefined ? parsed.data.adminNote : current.adminNote ?? null;
 
@@ -1108,7 +1372,7 @@ async function startServer() {
     );
     recordAudit(
       req.auth!.email,
-      `Updated Report Status → ${updated.status}`,
+      `Updated Report Status → ${updated.status} (${dept})`,
       updated.referenceCode
     );
     broadcastEvent('report_updated', {
@@ -1156,6 +1420,10 @@ async function startServer() {
       title: created.title,
       severity: created.severity,
       district: created.district,
+    });
+    // Trigger real Email/SMS dispatch asynchronously to matching subscribers
+    void dispatchAlertNotifications(created).catch(() => {
+      // Delivery failures are logged in notification_logs
     });
     res.status(201).json({ alert: created });
   });
@@ -1209,7 +1477,7 @@ async function startServer() {
     res.json({ users: rows.map((r) => toPublicUser(mapUserRow(r))) });
   });
 
-  app.patch('/api/admin/users/:id/status', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/admin/users/:id/status', requireAuth, requireSuperAdmin, (req: AuthenticatedRequest, res) => {
     const parsed = userStatusSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json(formatZodError(parsed.error));
@@ -1223,14 +1491,94 @@ async function startServer() {
       return;
     }
     const user = mapUserRow(row);
-    if (user.role === 'admin') {
-      res.status(403).json({ error: 'Administrator accounts cannot be suspended here.' });
+    if (user.role === 'admin' && user.department === 'all') {
+      res.status(403).json({ error: 'Super Administrator accounts cannot be suspended here.' });
       return;
     }
     db.prepare('UPDATE users SET status = ? WHERE id = ?').run(parsed.data.status, user.id);
     user.status = parsed.data.status;
     recordAudit(req.auth!.email, `Set User Status → ${parsed.data.status}`, user.email);
     res.json({ user: toPublicUser(user) });
+  });
+
+  app.patch('/api/admin/users/:id/role', requireAuth, requireSuperAdmin, (req: AuthenticatedRequest, res) => {
+    const parsed = updateUserRoleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json(formatZodError(parsed.error));
+      return;
+    }
+    const row = db
+      .prepare('SELECT * FROM users WHERE id = ? LIMIT 1')
+      .get(req.params.id) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    const user = mapUserRow(row);
+    if (user.id === req.auth!.sub && parsed.data.role !== 'admin') {
+      res.status(400).json({ error: 'You cannot demote your own active admin account.' });
+      return;
+    }
+    const nextRole = parsed.data.role;
+    const nextDept: AdminDepartment = nextRole === 'admin' ? parsed.data.department : 'all';
+    db.prepare('UPDATE users SET role = ?, department = ? WHERE id = ?').run(
+      nextRole,
+      nextDept,
+      user.id
+    );
+    user.role = nextRole;
+    user.department = nextDept;
+    recordAudit(
+      req.auth!.email,
+      `Assigned Role → ${nextRole} (${nextDept})`,
+      user.email
+    );
+    res.json({ user: toPublicUser(user) });
+  });
+
+  app.get('/api/admin/notifications', requireAuth, requireAdmin, (_req, res) => {
+    const rows = db
+      .prepare('SELECT * FROM notification_logs ORDER BY sort_ts DESC LIMIT 50')
+      .all() as Record<string, unknown>[];
+    res.json({
+      config: getNotificationConfigStatus(),
+      logs: rows.map((r) => {
+        const log = mapNotificationLogRow(r);
+        return {
+          id: log.id,
+          channel: log.channel,
+          recipient: log.recipient,
+          subject: log.subject,
+          bodyPreview: log.bodyPreview,
+          status: log.status,
+          provider: log.provider,
+          errorMessage: log.errorMessage ?? undefined,
+          createdAt: log.createdAt,
+        };
+      }),
+    });
+  });
+
+  app.post('/api/admin/notifications/test', requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    const parsed = testNotificationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json(formatZodError(parsed.error));
+      return;
+    }
+    const result =
+      parsed.data.channel === 'email'
+        ? await sendEmailNotification(
+            parsed.data.recipient,
+            'CivicShield Karachi — Test Alert Delivery',
+            parsed.data.message
+          )
+        : await sendSmsNotification(parsed.data.recipient, parsed.data.message);
+    recordAudit(
+      req.auth!.email,
+      `Sent Test ${parsed.data.channel.toUpperCase()} (${result.status})`,
+      parsed.data.recipient
+    );
+    res.json({ result });
   });
 
   app.get('/api/admin/subscriptions', requireAuth, requireAdmin, (_req, res) => {
@@ -1434,11 +1782,14 @@ async function startServer() {
     const cached = getCached<string>(key);
     if (cached) return cached;
     try {
-      const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(
+      const url = `https://nominatim.openstreetmap.org/reverse?format=json&accept-language=en&lat=${encodeURIComponent(
         lat
       )}&lon=${encodeURIComponent(lon)}`;
       const r = await fetch(url, {
-        headers: { 'User-Agent': 'CivicShield/1.0 (public-safety-portal)' },
+        headers: {
+          'User-Agent': 'CivicShield/1.0 (public-safety-portal)',
+          'Accept-Language': 'en',
+        },
         signal: AbortSignal.timeout(5000),
       });
       if (!r.ok) return `${lat.toFixed(3)}, ${lon.toFixed(3)}`;
@@ -1591,19 +1942,35 @@ async function startServer() {
         node["amenity"="shelter"](around:8000,${coords.lat},${coords.lon});
         node["social_facility"="shelter"](around:8000,${coords.lat},${coords.lon});
       );out center 40;`;
-      const [ovRes, placeName] = await Promise.all([
-        fetch('https://overpass-api.de/api/interpreter', {
+      const fetchOverpass = async (endpoint: string) =>
+        fetch(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
             'User-Agent': 'CivicShield/1.0 (public-safety-portal)',
           },
           body: `data=${encodeURIComponent(query)}`,
-          signal: AbortSignal.timeout(9000),
-        }),
-        fetchPlaceName(coords.lat, coords.lon),
-      ]);
-      if (!ovRes.ok) {
+          signal: AbortSignal.timeout(10000),
+        });
+
+      const placePromise = fetchPlaceName(coords.lat, coords.lon);
+      let ovRes: globalThis.Response | null = null;
+      for (const mirror of [
+        'https://overpass-api.de/api/interpreter',
+        'https://overpass.kumi.systems/api/interpreter',
+      ]) {
+        try {
+          const attempt = await fetchOverpass(mirror);
+          if (attempt.ok) {
+            ovRes = attempt;
+            break;
+          }
+        } catch {
+          // Try next Overpass mirror
+        }
+      }
+      const placeName = await placePromise;
+      if (!ovRes || !ovRes.ok) {
         res.status(502).json({ error: 'Live map directory is temporarily unavailable.' });
         return;
       }

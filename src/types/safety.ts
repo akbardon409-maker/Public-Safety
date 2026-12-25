@@ -8,6 +8,7 @@ export type PageRoute =
   | 'admin';
 
 export type UserRole = 'citizen' | 'admin';
+export type AdminDepartment = 'all' | 'police' | 'fire' | 'medical' | 'municipal';
 export type UserStatus = 'active' | 'suspended';
 
 export type Lang = 'en' | 'ur';
@@ -19,6 +20,7 @@ export interface AuthUser {
   phone: string;
   district: string;
   role: UserRole;
+  department?: AdminDepartment;
   status: UserStatus;
   emailVerified?: boolean;
   totpEnabled?: boolean;
@@ -41,7 +43,10 @@ export interface AdminOverviewData {
     citizensCount: number;
     subscriptionsCount: number;
     sosLogsCount: number;
+    checkInsCount?: number;
+    notificationsSentCount?: number;
   };
+  departmentScope?: AdminDepartment;
   reportsByStatus: Record<ReportStatus, number>;
   reportsByCategory: Record<string, number>;
   reportsByDistrict: Record<string, number>;
@@ -175,9 +180,44 @@ export interface IncidentReport {
   status: ReportStatus;
   adminNote?: string;
   updatedAt?: string;
+  lat?: number | null;
+  lon?: number | null;
+  confirmationsCount?: number;
+  userConfirmed?: boolean;
   mapX: number;
   mapY: number;
   isUserSubmitted?: boolean;
+}
+
+export interface SafetyCheckIn {
+  id: string;
+  shareCode: string;
+  displayName: string;
+  status: 'safe' | 'need_help';
+  locationLabel: string;
+  lat?: number | null;
+  lon?: number | null;
+  message: string;
+  createdAt: string;
+}
+
+export interface NotificationConfigStatus {
+  emailConfigured: boolean;
+  emailProvider: 'smtp' | 'resend' | 'none';
+  smsConfigured: boolean;
+  smsProvider: 'twilio' | 'none';
+}
+
+export interface NotificationLogEntry {
+  id: string;
+  channel: 'email' | 'sms';
+  recipient: string;
+  subject: string;
+  bodyPreview: string;
+  status: 'sent' | 'failed' | 'not_configured';
+  provider: string;
+  errorMessage?: string;
+  createdAt: string;
 }
 
 export interface EmergencyNumberItem {

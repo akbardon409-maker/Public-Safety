@@ -49,7 +49,7 @@ export function AuthPage({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [district, setDistrict] = useState('Central Civic');
+  const [district, setDistrict] = useState('Saddar');
   const [password, setPassword] = useState('');
 
   // Reset password fields

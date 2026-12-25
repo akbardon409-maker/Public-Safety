@@ -6,6 +6,7 @@ import {
   Mic,
   Printer,
   Search,
+  ThumbsUp,
   Trash2,
 } from 'lucide-react';
 import { DISTRICTS } from '../data/safetyData';
@@ -29,6 +30,7 @@ interface ReportPageProps {
   onClearPrefill: () => void;
   onReportCreated: (report: IncidentReport) => void;
   onDeleteReport: (id: string) => void;
+  onToggleConfirmReport?: (id: string) => Promise<void>;
   onOpenSos: () => void;
   onOpenAuth: () => void;
   onNotify: (text: string, tone?: 'neutral' | 'success' | 'urgent') => void;
@@ -56,6 +58,7 @@ export function ReportPage({
   onClearPrefill,
   onReportCreated,
   onDeleteReport,
+  onToggleConfirmReport,
   onOpenSos,
   onOpenAuth,
   onNotify,
@@ -65,8 +68,9 @@ export function ReportPage({
   // Form fields
   const [category, setCategory] = useState<IncidentCategory>('Road Hazard');
   const [urgency, setUrgency] = useState<IncidentUrgency>('Urgent');
-  const [district, setDistrict] = useState(prefill?.district || 'Central Civic');
+  const [district, setDistrict] = useState(prefill?.district || 'Saddar');
   const [location, setLocation] = useState(prefill?.location || '');
+  const [gpsCoords, setGpsCoords] = useState<{ lat: number; lon: number } | null>(null);
   const [occurredAt, setOccurredAt] = useState(() => {
     const now = new Date();
     now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
@@ -152,10 +156,11 @@ export function ReportPage({
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        setGpsCoords({ lat: pos.coords.latitude, lon: pos.coords.longitude });
         setLocation(
           `GPS ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`
         );
-        onNotify('Current coordinates added to report.', 'success');
+        onNotify('Exact GPS coordinates attached for Karachi hotspot map.', 'success');
       },
       () => {
         onNotify('Could not read GPS location. Enter the street name or landmark manually.');
@@ -213,12 +218,15 @@ export function ReportPage({
           reporterPhone: anonymous ? undefined : reporterPhone.trim() || undefined,
           reporterEmail: anonymous ? undefined : reporterEmail.trim() || undefined,
           photoDataUrl,
+          lat: gpsCoords?.lat,
+          lon: gpsCoords?.lon,
         },
         authToken
       );
       onReportCreated(res.report);
       setSubmittedReceipt(res.report);
       setLocation('');
+      setGpsCoords(null);
       setDescription('');
       setPhotoDataUrl(undefined);
       onClearPrefill();
@@ -765,6 +773,34 @@ export function ReportPage({
                   </div>
                 )}
               </dl>
+              {onToggleConfirmReport && (
+                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4">
+                  <span className="text-xs text-slate-500 tabular-nums">
+                    {trackResult.confirmationsCount ?? 0} citizen(s) confirmed this report
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void onToggleConfirmReport(trackResult.id).then(async () => {
+                        try {
+                          const refreshed = await api.trackReport(trackResult.referenceCode);
+                          setTrackResult(refreshed.report);
+                        } catch {
+                          // Keep previous view
+                        }
+                      });
+                    }}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold ${
+                      trackResult.userConfirmed
+                        ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                        : 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    }`}
+                  >
+                    <ThumbsUp className="h-3.5 w-3.5" />
+                    {trackResult.userConfirmed ? 'Confirmed' : 'Confirm / Me Too'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

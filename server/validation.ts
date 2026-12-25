@@ -24,7 +24,7 @@ export const registerSchema = z.object({
     .max(80, 'Full name is too long.'),
   email: emailSchema,
   phone: z.string().trim().max(30).optional().default(''),
-  district: z.string().trim().min(2).max(60).optional().default('Central Civic'),
+  district: z.string().trim().min(2).max(60).optional().default('Saddar'),
   password: passwordSchema,
 });
 
@@ -143,6 +143,8 @@ export const createReportSchema = z
         'Only standard image uploads are permitted.'
       )
       .optional(),
+    lat: z.number().min(-90).max(90).optional(),
+    lon: z.number().min(-180).max(180).optional(),
   })
   .superRefine((data, ctx) => {
     if (!data.anonymous) {
@@ -208,6 +210,44 @@ export const sosLogSchema = z.object({
 export const userStatusSchema = z.object({
   status: z.enum(['active', 'suspended']),
 });
+
+export const adminDepartmentSchema = z.enum([
+  'all',
+  'police',
+  'fire',
+  'medical',
+  'municipal',
+]);
+
+export const updateUserRoleSchema = z.object({
+  role: z.enum(['citizen', 'admin']),
+  department: adminDepartmentSchema.optional().default('all'),
+});
+
+export const createCheckInSchema = z.object({
+  displayName: z.string().trim().min(2, 'Enter your name.').max(80),
+  status: z.enum(['safe', 'need_help']),
+  locationLabel: z.string().trim().min(2, 'Enter your area or use GPS.').max(200),
+  lat: z.number().min(-90).max(90).optional(),
+  lon: z.number().min(-180).max(180).optional(),
+  message: z.string().trim().max(400).optional().default(''),
+});
+
+export const testNotificationSchema = z
+  .object({
+    channel: z.enum(['email', 'sms']),
+    recipient: z.string().trim().min(4, 'Enter a valid recipient.').max(160),
+    message: z.string().trim().min(5).max(400).optional().default('Test alert from CivicShield Karachi Operations Desk.'),
+  })
+  .superRefine((data, ctx) => {
+    if (data.channel === 'email' && !z.string().email().safeParse(data.recipient).success) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['recipient'],
+        message: 'Enter a valid email address.',
+      });
+    }
+  });
 
 export const createFacilitySchema = z.object({
   name: z.string().trim().min(3, 'Facility name is required.').max(120),
